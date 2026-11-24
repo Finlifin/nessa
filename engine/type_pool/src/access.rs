@@ -144,6 +144,7 @@ impl TypePool {
         for record in &self.trait_impls {
             crate::traits::validate_record_scope(&scopes, record)?;
         }
+        self.mark_mutated();
         for table in &self.vtables {
             if !scopes.is_empty()
                 && table

@@ -51,12 +51,12 @@ impl TypePool {
             .canonical_type(item)
             .filter(|&ty| self.is_static_associated_type(ty))
             .ok_or_else(|| SnapshotError::new("IterationStep requires a concrete Item"))?;
-        for &ty in &self.structural_types {
-            if matches!(self.get(ty).kind, TypeKind::Enum { .. })
-                && self.validate_iteration_step_item(ty)? == item
-            {
-                return Ok(ty);
-            }
+        let key = (6u8, vec![item.as_u32()]);
+        if let Some(ty) = self.find_structural_by_key(&key)
+            && matches!(self.get(ty).kind, TypeKind::Enum { .. })
+            && self.validate_iteration_step_item(ty)? == item
+        {
+            return Ok(ty);
         }
         let ty = self.register(TypeInfo {
             kind: TypeKind::Enum {
@@ -84,6 +84,7 @@ impl TypePool {
             align: 0,
         });
         self.structural_types.push(ty);
+        self.record_structural_index(key, ty);
         Ok(ty)
     }
 
@@ -110,13 +111,21 @@ impl TypePool {
         ty: TypeIndex,
     ) -> Result<TypeIndex, SnapshotError> {
         let info = self.get(ty);
+        self.validate_iteration_step_item_with_id(ty, info.type_id, self.identity_input.is_some())
+    }
+
+    pub(crate) fn validate_iteration_step_item_with_id(
+        &self,
+        ty: TypeIndex,
+        type_id: TypeId,
+        has_identity_input: bool,
+    ) -> Result<TypeIndex, SnapshotError> {
+        let info = self.get(ty);
         let item = step_payload(&info.kind)
             .and_then(|item| self.canonical_type(item))
             .filter(|&item| self.is_static_associated_type(item))
             .filter(|_| {
-                (info.type_id == TypeId::ZERO || self.identity_input.is_some())
-                    && info.size == 0
-                    && info.align == 0
+                (type_id == TypeId::ZERO || has_identity_input) && info.size == 0 && info.align == 0
             })
             .ok_or_else(|| SnapshotError::new("invalid structural IterationStep descriptor"))?;
         Ok(item)

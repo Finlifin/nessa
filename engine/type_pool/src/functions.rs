@@ -191,6 +191,7 @@ impl TypePool {
         for (table, slot, function) in table_updates {
             self.vtables[table].entries[slot] = function;
         }
+        self.mark_mutated();
         Ok(())
     }
 
@@ -244,6 +245,7 @@ impl TypePool {
                 *id = replacements[id];
             }
         }
+        self.mark_mutated();
         Ok(())
     }
 
@@ -294,6 +296,7 @@ impl TypePool {
         self.associated_bindings
             .retain(|b| kept_impl_keys.contains(&(b.implementor, b.trait_type, b.visible_scope)));
         self.vtables.retain(|table| keep_vtable(table));
+        self.mark_mutated();
     }
 }
 

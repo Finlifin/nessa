@@ -27,7 +27,7 @@ mod source_units;
 mod standard_library;
 
 pub use diagnostic::Diagnostic;
-pub use execution::{ArtifactLoadError, install_artifact};
+pub use execution::{ArtifactLoadError, install_artifact, install_validated_artifact};
 pub use initialization::{EngineConfig, JitConfig, JitMode, JitStats};
 pub use nir::OptLevel;
 pub use wasm::{

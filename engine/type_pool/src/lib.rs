@@ -458,6 +458,12 @@ pub struct VTable {
 // TypePool — the central type registry
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+pub(crate) enum StructuralSlot {
+    One(TypeIndex),
+    Many(Vec<TypeIndex>),
+}
+
 /// Central registry for all types in the program.  Populated during
 /// compilation (resolution phase) and serialised into NSBC archives.
 /// At runtime the pool is read-only.
@@ -467,6 +473,9 @@ pub struct TypePool {
     /// Indices created by structural interning. Raw registrations may represent
     /// nominal declarations even when their descriptor resembles a signature.
     structural_types: Vec<TypeIndex>,
+    /// O(1) normalized-shape lookup over `structural_types`.
+    structural_index: std::collections::HashMap<snapshot::StructuralKey, StructuralSlot>,
+    structural_index_dirty: bool,
     /// Pre-indexed `TypeKind::Future` entries for fast runtime `Future(T)` lookup.
     future_types: Vec<TypeIndex>,
     future_index_dirty: bool,
@@ -490,6 +499,7 @@ pub struct TypePool {
     null_type: TypeIndex,
     identity_input: Option<TypeIdentityInput>,
     identity_dirty: std::sync::atomic::AtomicBool,
+    validated_clean: std::sync::atomic::AtomicBool,
     identity_known: [TypeIndex; 9],
     /// Types confirmed free of associated binders and templates. Appending
     /// types cannot change a confirmed result; `get_mut` clears the cache.
@@ -502,6 +512,8 @@ impl TypePool {
         Self {
             types: Vec::new(),
             structural_types: Vec::new(),
+            structural_index: std::collections::HashMap::new(),
+            structural_index_dirty: false,
             future_types: Vec::new(),
             future_index_dirty: false,
             id_to_index: std::collections::HashMap::new(),
@@ -517,6 +529,7 @@ impl TypePool {
             null_type: TypeIndex::INVALID,
             identity_input: None,
             identity_dirty: std::sync::atomic::AtomicBool::new(false),
+            validated_clean: std::sync::atomic::AtomicBool::new(false),
             identity_known: [TypeIndex::INVALID; 9],
             concrete_types: std::sync::Mutex::new(Vec::new()),
         }
@@ -618,15 +631,11 @@ impl TypePool {
                 | TypeKind::ErrorQualified { .. }
                 | TypeKind::EffectQualified { .. }
         );
-        if structural {
-            let discriminant = std::mem::discriminant(&kind);
-            if let Some(index) = self.structural_types.iter().copied().find(|index| {
-                let info = &self.types[index.as_u32() as usize];
-                std::mem::discriminant(&info.kind) == discriminant
-                    && same_structural_shape(&self.normalize_structural(info.kind.clone()), &kind)
-            }) {
-                return index;
-            }
+        let key_opt = structural.then(|| snapshot::structural_key(&kind));
+        if let Some(ref key) = key_opt
+            && let Some(index) = self.find_structural_by_key(key)
+        {
+            return index;
         }
         let (size, align) = if matches!(kind, TypeKind::Future { .. }) {
             (8, 8)
@@ -641,10 +650,104 @@ impl TypePool {
             size,
             align,
         });
-        if structural {
+        if let Some(key) = key_opt {
             self.structural_types.push(index);
+            self.record_structural_index(key, index);
         }
         index
+    }
+
+    pub(crate) fn mark_mutated(&self) {
+        self.validated_clean
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_validated_clean(&self) -> bool {
+        self.validated_clean
+            .load(std::sync::atomic::Ordering::Acquire)
+            && !self.identities_need_validation()
+            && self.identity_known == crate::identity::known_traits(self)
+    }
+
+    pub(crate) fn ensure_structural_index(&mut self) {
+        if !self.structural_index_dirty {
+            return;
+        }
+        self.structural_index.clear();
+        for i in 0..self.structural_types.len() {
+            let ty = self.structural_types[i];
+            let Some(info) = self.types.get(ty.as_u32() as usize) else {
+                continue;
+            };
+            let normalized = self.normalize_structural(info.kind.clone());
+            let key = snapshot::structural_key(&normalized);
+            Self::insert_structural_slot(&mut self.structural_index, key, ty);
+        }
+        self.structural_index_dirty = false;
+    }
+
+    pub(crate) fn insert_structural_slot(
+        map: &mut std::collections::HashMap<snapshot::StructuralKey, StructuralSlot>,
+        key: snapshot::StructuralKey,
+        index: TypeIndex,
+    ) {
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(StructuralSlot::One(index));
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => match o.get_mut() {
+                StructuralSlot::One(existing) => {
+                    if *existing != index {
+                        let first = *existing;
+                        *o.get_mut() = StructuralSlot::Many(vec![first, index]);
+                    }
+                }
+                StructuralSlot::Many(list) => {
+                    if !list.contains(&index) {
+                        list.push(index);
+                    }
+                }
+            },
+        }
+    }
+
+    pub(crate) fn record_structural_index(
+        &mut self,
+        key: snapshot::StructuralKey,
+        index: TypeIndex,
+    ) {
+        if !self.structural_index_dirty {
+            Self::insert_structural_slot(&mut self.structural_index, key, index);
+        }
+    }
+
+    pub(crate) fn find_structural_by_key(
+        &mut self,
+        key: &snapshot::StructuralKey,
+    ) -> Option<TypeIndex> {
+        self.ensure_structural_index();
+        match self.structural_index.get(key)? {
+            StructuralSlot::One(ty) => Some(*ty),
+            StructuralSlot::Many(list) => list.first().copied(),
+        }
+    }
+
+    pub(crate) fn find_structural_matching(
+        &mut self,
+        key: &snapshot::StructuralKey,
+        mut pred: impl FnMut(&TypeInfo) -> bool,
+    ) -> Option<TypeIndex> {
+        self.ensure_structural_index();
+        match self.structural_index.get(key)? {
+            StructuralSlot::One(ty) => {
+                let info = self.types.get(ty.as_u32() as usize)?;
+                pred(info).then_some(*ty)
+            }
+            StructuralSlot::Many(list) => list
+                .iter()
+                .copied()
+                .find(|ty| self.types.get(ty.as_u32() as usize).is_some_and(&mut pred)),
+        }
     }
 
     fn normalize_structural(&self, mut kind: TypeKind) -> TypeKind {
@@ -815,6 +918,7 @@ impl TypePool {
 
     /// Add a method to a type's method table.
     pub fn add_method(&mut self, ty: TypeIndex, slot: MethodSlot) {
+        self.mark_mutated();
         self.methods[ty.as_u32() as usize].push(slot);
     }
 
@@ -832,6 +936,7 @@ impl TypePool {
 
     /// Record that `implementor` implements `trait_type`.
     pub fn add_trait_impl(&mut self, record: TraitImplRecord) {
+        self.mark_mutated();
         self.trait_impls.push(record);
     }
 
@@ -879,6 +984,7 @@ impl TypePool {
 
     /// Register a vtable for a specific trait+implementor pair.
     pub fn add_vtable(&mut self, vtable: VTable) {
+        self.mark_mutated();
         self.vtables.push(vtable);
     }
 
@@ -915,6 +1021,7 @@ impl TypePool {
     /// Look up type info mutably by index.
     pub fn get_mut(&mut self, idx: TypeIndex) -> &mut TypeInfo {
         self.invalidate_type_identities();
+        self.structural_index_dirty = true;
         self.future_index_dirty = true;
         self.concrete_types
             .get_mut()
@@ -1090,62 +1197,6 @@ impl TypePool {
                 _ => return cur,
             }
         }
-    }
-}
-
-/// Nominal type definitions never compare equal through this shape predicate.
-fn same_structural_shape(left: &TypeKind, right: &TypeKind) -> bool {
-    match (left, right) {
-        (
-            TypeKind::IterationStepTemplate { item: left },
-            TypeKind::IterationStepTemplate { item: right },
-        ) => left == right,
-        (TypeKind::Tuple { elements: left }, TypeKind::Tuple { elements: right }) => left == right,
-        (
-            TypeKind::Function {
-                params: left,
-                ret: left_ret,
-            },
-            TypeKind::Function {
-                params: right,
-                ret: right_ret,
-            },
-        ) => left == right && left_ret == right_ret,
-        (
-            TypeKind::Effect {
-                params: left,
-                ret: left_ret,
-                is_async: left_async,
-            },
-            TypeKind::Effect {
-                params: right,
-                ret: right_ret,
-                is_async: right_async,
-            },
-        ) => left == right && left_ret == right_ret && left_async == right_async,
-        (TypeKind::Optional { inner: left }, TypeKind::Optional { inner: right })
-        | (TypeKind::Future { inner: left }, TypeKind::Future { inner: right }) => left == right,
-        (
-            TypeKind::ErrorQualified {
-                errors: left,
-                inner: left_inner,
-            },
-            TypeKind::ErrorQualified {
-                errors: right,
-                inner: right_inner,
-            },
-        ) => left == right && left_inner == right_inner,
-        (
-            TypeKind::EffectQualified {
-                effects: left,
-                inner: left_inner,
-            },
-            TypeKind::EffectQualified {
-                effects: right,
-                inner: right_inner,
-            },
-        ) => left == right && left_inner == right_inner,
-        _ => false,
     }
 }
 

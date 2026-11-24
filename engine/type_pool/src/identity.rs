@@ -17,7 +17,7 @@ pub struct PackageTypeContext {
     pub qualified_name: String,
     pub version: String,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum IdentityPathSegment {
     Named(String),
     Lexical { kind: u8, ordinal: u32 },
@@ -107,6 +107,7 @@ impl TypePool {
         self.identity_input.as_ref()
     }
     pub(crate) fn invalidate_type_identities(&self) {
+        self.mark_mutated();
         if self.identity_input.is_some() {
             self.identity_dirty.store(true, Ordering::Relaxed);
         }
@@ -122,19 +123,38 @@ impl TypePool {
         &mut self,
         input: TypeIdentityInput,
     ) -> Result<(), TypeIdentityError> {
+        self.validate_raw_with_identity_flag(true)
+            .map_err(|error| fail(error.to_string()))?;
         self.validate_collection_layouts()
             .map_err(|error| fail(error.to_string()))?;
         let ids = crate::identity_encoding::compute(self, &input)?;
-        self.identity_lookup(&ids)?;
-        let mut snapshot = self.snapshot();
-        for (info, id) in snapshot.types.iter_mut().zip(ids) {
+        let id_to_index = self.identity_lookup(&ids)?;
+        self.validate_structural_provenance_with_ids(&ids, true)
+            .map_err(|error| fail(error.to_string()))?;
+        // Every structural, layout, cycle, dispatch, and identity check succeeded.
+        // Commit in-place so failure paths never mutate `self` and success avoids cloning.
+        for (info, id) in self.types.iter_mut().zip(ids) {
             info.type_id = id;
         }
-        snapshot.identity_input = Some(input);
-        // Restore validates the complete candidate graph, IDs and reverse map.
-        // Nothing in the original registry changes if any check fails.
-        let candidate = Self::restore(snapshot).map_err(|error| fail(error.to_string()))?;
-        *self = candidate;
+        if self.future_index_dirty {
+            self.future_types = self
+                .types
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, info)| {
+                    matches!(info.kind, TypeKind::Future { .. })
+                        .then_some(TypeIndex::from_raw(idx as u32))
+                })
+                .collect();
+            self.future_index_dirty = false;
+        }
+        self.ensure_structural_index();
+        self.scope_packages = self.scopes.iter().map(|s| s.package).collect();
+        self.id_to_index = id_to_index;
+        self.identity_input = Some(input);
+        self.identity_known = known_traits(self);
+        self.identity_dirty.store(false, Ordering::Release);
+        self.validated_clean.store(true, Ordering::Release);
         Ok(())
     }
     /// Stable user tags require finalized provenance. Checked immutable lookups
@@ -156,12 +176,17 @@ impl TypePool {
         Ok(id)
     }
     pub fn validate_type_identities(&self) -> Result<(), TypeIdentityError> {
+        if self.identity_input.is_none() {
+            return Ok(());
+        }
+        self.validate_raw_with_identity_flag(true)
+            .map_err(|error| fail(error.to_string()))?;
+        self.validate_type_identities_checked()
+    }
+    pub(crate) fn validate_type_identities_checked(&self) -> Result<(), TypeIdentityError> {
         let Some(input) = &self.identity_input else {
             return Ok(());
         };
-        self.snapshot()
-            .validate()
-            .map_err(|error| fail(error.to_string()))?;
         let ids = crate::identity_encoding::compute(self, input)?;
         if self
             .types

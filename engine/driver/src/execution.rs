@@ -124,6 +124,16 @@ pub fn install_artifact(
     artifact: CompiledArtifact,
 ) -> Result<Option<FuncId>, ArtifactLoadError> {
     nsbc::validate_artifact(&artifact).map_err(ArtifactLoadError::InvalidMetadata)?;
+    install_validated_artifact(vm, artifact)
+}
+
+/// Install an artifact that has already passed [`nsbc::validate_artifact`] (such as an archive
+/// freshly decoded and validated by [`nsbc_io::read_artifact`]) without repeating full-bytecode
+/// verification a second time.
+pub fn install_validated_artifact(
+    vm: &mut Vm,
+    artifact: CompiledArtifact,
+) -> Result<Option<FuncId>, ArtifactLoadError> {
     if artifact.builtin_abi_version != runtime::BUILTIN_ABI_VERSION {
         return Err(ArtifactLoadError::IncompatibleBuiltin(format!(
             "revision {}, expected {}",
@@ -192,24 +202,25 @@ pub fn install_artifact(
         .map_err(ArtifactLoadError::Runtime)?;
     vm.initialize_globals(&artifact.codegen_output.globals)
         .map_err(ArtifactLoadError::Runtime)?;
-    for function in artifact.codegen_output.functions {
-        vm.add_function(FunctionCode {
-            display_owner: function.display_owner,
-            abi: function.abi,
-            func_id: function.func_id,
-            instructions: function.instructions,
-            register_count: function.register_count,
-            param_count: function.param_count,
-            is_closure: function.is_closure,
-            function_type: function.function_type,
-        });
-    }
-    vm.install_method_call_scopes(artifact.codegen_output.method_call_scopes)
+    vm.add_functions_batch(
+        artifact
+            .codegen_output
+            .functions
+            .into_iter()
+            .map(|function| FunctionCode {
+                display_owner: function.display_owner,
+                abi: function.abi,
+                func_id: function.func_id,
+                instructions: function.instructions,
+                register_count: function.register_count,
+                param_count: function.param_count,
+                is_closure: function.is_closure,
+                function_type: function.function_type,
+            }),
+    );
+    vm.install_prevalidated_method_call_scopes(artifact.codegen_output.method_call_scopes);
+    vm.push_constants_batch(&artifact.codegen_output.constants)
         .map_err(ArtifactLoadError::Runtime)?;
-    for constant in artifact.codegen_output.constants {
-        vm.push_constant(&constant)
-            .map_err(ArtifactLoadError::Runtime)?;
-    }
     Ok(artifact.entry)
 }
 

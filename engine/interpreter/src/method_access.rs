@@ -64,6 +64,22 @@ impl Vm {
         Ok(())
     }
 
+    /// Install method call scopes from an artifact that has already passed
+    /// [`nsbc::validate_artifact`] (`validate_method_contexts_parts`).
+    pub fn install_prevalidated_method_call_scopes(&mut self, contexts: Vec<MethodCallScope>) {
+        let _operation = self.operation();
+        let mut scopes = FastHashMap::default();
+        scopes.reserve(contexts.len());
+        for context in contexts {
+            scopes.insert((context.func_id, context.pc as usize), context.scope);
+        }
+        self.with_exclusive_shared_mut(|shared| {
+            shared.method_call_scopes = scopes;
+        });
+        self.bump_metadata_epoch();
+        self.invalidate_jit();
+    }
+
     /// Incrementally validate and register `MethodCallScope` entries for newly loaded functions
     /// (`new_func_range`) without discarding previously installed module call contexts.
     pub fn append_method_call_scopes(

@@ -91,6 +91,7 @@ impl TypePool {
             return Err(fail("cannot extend a published implementation table"));
         }
         crate::access::validate_method(&self.scopes, &method, &self.scope_packages)?;
+        self.mark_mutated();
         self.trait_impls[records[0]].methods.push(method);
         Ok(())
     }

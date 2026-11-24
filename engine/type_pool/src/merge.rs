@@ -148,607 +148,677 @@ impl TypePool {
         &mut self,
         src: &TypePool,
     ) -> Result<MergedPoolMapping, SnapshotError> {
-        src.validate()?;
-        let src_snap = src.snapshot();
-        let src_input = src_snap.identity_input.as_ref().ok_or_else(|| {
-            SnapshotError::new("cannot merge TypePool without finalized TypeIdentityInput")
-        })?;
+        let mut mappings = self.merge_types_and_scopes_batch(&[src])?;
+        Ok(mappings.pop().expect("single source produces one mapping"))
+    }
+
+    /// Merge multiple validated [`TypePool`]s into `self` in a single batch, finalizing
+    /// cryptographic [`TypeId`]s once across the combined graph instead of per-package.
+    pub fn merge_types_and_scopes_batch(
+        &mut self,
+        sources: &[&TypePool],
+    ) -> Result<Vec<MergedPoolMapping>, SnapshotError> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &src in sources {
+            if !src.is_validated_clean() {
+                src.validate()?;
+            }
+            if src.identity_input.is_none() {
+                return Err(SnapshotError::new(
+                    "cannot merge TypePool without finalized TypeIdentityInput",
+                ));
+            }
+        }
 
         if self.identity_input.is_none() {
+            let first_schema = sources[0].identity_input.as_ref().unwrap().schema;
             self.identity_input = Some(TypeIdentityInput {
-                schema: src_input.schema,
+                schema: first_schema,
                 packages: Vec::new(),
                 declarations: Vec::new(),
             });
             self.identity_known = crate::identity::known_traits(self);
         }
 
-        let mut identity_pkg_map = Vec::with_capacity(src_input.packages.len());
-        {
-            let dst_input = self.identity_input.as_mut().unwrap();
-            if dst_input.schema != src_input.schema {
-                return Err(SnapshotError::new("incompatible TypeIdentityInput schema"));
-            }
-            for pkg in &src_input.packages {
-                if let Some(pos) = dst_input.packages.iter().position(|existing| {
-                    existing.identity == pkg.identity
-                        && existing.qualified_name == pkg.qualified_name
-                        && existing.version == pkg.version
-                }) {
-                    identity_pkg_map.push(pos as u32);
-                } else {
-                    let idx = dst_input.packages.len() as u32;
-                    dst_input.packages.push(pkg.clone());
-                    identity_pkg_map.push(idx);
-                }
+        // Build O(1) lookup tables over `self`'s existing declarations, associated binders,
+        // trait schemas, and associated defaults so merging P packages stays O(total items).
+        let mut decl_index: HashMap<
+            (
+                u32,
+                Vec<crate::IdentityPathSegment>,
+                std::mem::Discriminant<TypeKind>,
+            ),
+            TypeIndex,
+        > = HashMap::new();
+        if let Some(dst_input) = self.identity_input.as_ref() {
+            for d in &dst_input.declarations {
+                let disc = std::mem::discriminant(&self.get(d.type_index).kind);
+                decl_index.insert((d.package, d.path.clone(), disc), d.type_index);
             }
         }
 
-        let src_structural: HashSet<TypeIndex> =
-            src_snap.structural_types.iter().copied().collect();
-        let src_decl_by_ty: HashMap<TypeIndex, &NominalTypeProvenance> = src_input
-            .declarations
+        let mut assoc_binder_index: HashMap<(TypeIndex, str_interner::StrId), TypeIndex> =
+            HashMap::new();
+        for (i, existing_info) in self.types.iter().enumerate() {
+            if let TypeKind::AssociatedType { trait_owner, name } = &existing_info.kind {
+                assoc_binder_index.insert((*trait_owner, *name), TypeIndex::from_raw(i as u32));
+            }
+        }
+
+        let mut trait_schema_owners: HashSet<TypeIndex> =
+            self.trait_schemas.iter().map(|s| s.trait_type).collect();
+        let mut assoc_default_keys: HashSet<(TypeIndex, str_interner::StrId)> = self
+            .associated_defaults
             .iter()
-            .map(|d| (d.type_index, d))
+            .map(|d| (d.trait_owner, d.name))
             .collect();
-
-        let mut resolved: Vec<Option<TypeIndex>> = vec![None; src_snap.types.len()];
-        let mut newly_added_nominals: Vec<(TypeIndex, TypeIndex)> = Vec::new();
-        let mut new_declarations: Vec<NominalTypeProvenance> = Vec::new();
-
-        // Pass 1: Match or allocate every non-structural, non-alias type carrying a nonzero stable `TypeId`
-        // (intrinsics, well-known traits, collection roles, and user nominal declarations).
-        for (raw_i, info) in src_snap.types.iter().enumerate() {
-            let src_ty = TypeIndex::from_raw(raw_i as u32);
-            if matches!(info.kind, TypeKind::Typealias { .. })
-                || src_structural.contains(&src_ty)
-                || info.type_id == TypeId::ZERO
-            {
-                continue;
-            }
-            if let Some(&existing) = self.id_to_index.get(&info.type_id) {
-                resolved[raw_i] = Some(existing);
-            } else {
-                let decl = src_decl_by_ty.get(&src_ty).ok_or_else(|| {
-                    SnapshotError::new("missing NominalTypeProvenance for merged nominal type")
-                })?;
-                let dst_pkg_idx = identity_pkg_map[decl.package as usize];
-                if let Some(dst_input) = self.identity_input.as_ref()
-                    && let Some(prev) = dst_input.declarations.iter().find(|d| {
-                        d.package == dst_pkg_idx
-                            && d.path == decl.path
-                            && std::mem::discriminant(&self.get(d.type_index).kind)
-                                == std::mem::discriminant(&info.kind)
-                    })
-                {
-                    let pkg_name = &dst_input.packages[dst_pkg_idx as usize].qualified_name;
-                    return Err(SnapshotError::new(format!(
-                        "nominal TypeId mismatch across separate compilation for `{pkg_name}`::{:?}: existing {:?} ({:?}) vs incoming {:?} ({:?})",
-                        decl.path,
-                        self.get(prev.type_index).type_id,
-                        self.get(prev.type_index).kind,
-                        info.type_id,
-                        info.kind,
-                    )));
-                }
-                let placeholder_kind = match &info.kind {
-                    TypeKind::Module { name } => TypeKind::Module { name: *name },
-                    _ => TypeKind::Intrinsic(crate::Intrinsic::Unit),
-                };
-                let new_dst = self.push(TypeInfo {
-                    kind: placeholder_kind,
-                    type_id: info.type_id,
-                    size: info.size,
-                    align: info.align,
-                });
-                resolved[raw_i] = Some(new_dst);
-                newly_added_nominals.push((src_ty, new_dst));
-                new_declarations.push(NominalTypeProvenance {
-                    type_index: new_dst,
-                    package: identity_pkg_map[decl.package as usize],
-                    path: decl.path.clone(),
-                    last_stable_version: decl.last_stable_version.clone(),
-                });
-            }
-        }
-
-        // Pass 2: Resolve `AssociatedType` binders, structural types, and transparent `Typealias`es.
-        fn resolve_entry(
-            dst: &mut TypePool,
-            src: &TypePool,
-            src_snap: &crate::TypePoolSnapshot,
-            src_structural: &HashSet<TypeIndex>,
-            resolved: &mut [Option<TypeIndex>],
-            visiting: &mut HashSet<TypeIndex>,
-            src_ty: TypeIndex,
-        ) -> Result<TypeIndex, SnapshotError> {
-            let idx = src_ty.as_u32() as usize;
-            if let Some(done) = resolved
-                .get(idx)
-                .copied()
-                .ok_or_else(|| SnapshotError::new("TypeIndex out of range during pool merge"))?
-            {
-                return Ok(done);
-            }
-            if !visiting.insert(src_ty) {
-                return Err(SnapshotError::new(
-                    "cyclic non-nominal descriptor during pool merge",
-                ));
-            }
-            let info = &src_snap.types[idx];
-            let mapped = match &info.kind {
-                TypeKind::Typealias { target, .. } => {
-                    let canon = src.canonical_type(*target).ok_or_else(|| {
-                        SnapshotError::new("invalid Typealias target in source pool")
-                    })?;
-                    resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        canon,
-                    )?
-                }
-                TypeKind::AssociatedType { trait_owner, name } => {
-                    let dst_owner = resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        *trait_owner,
-                    )?;
-                    if let Some(existing) =
-                        dst.types.iter().enumerate().find_map(|(i, existing_info)| {
-                            match &existing_info.kind {
-                                TypeKind::AssociatedType {
-                                    trait_owner: cand_owner,
-                                    name: cand_name,
-                                } if *cand_owner == dst_owner && *cand_name == *name => {
-                                    Some(TypeIndex::from_raw(i as u32))
-                                }
-                                _ => None,
-                            }
-                        })
-                    {
-                        existing
-                    } else {
-                        dst.push(TypeInfo {
-                            kind: TypeKind::AssociatedType {
-                                trait_owner: dst_owner,
-                                name: *name,
-                            },
-                            type_id: TypeId::ZERO,
-                            size: 0,
-                            align: 0,
-                        })
-                    }
-                }
-                TypeKind::Enum { .. } if src_structural.contains(&src_ty) => {
-                    let src_item = src
-                        .checked_iteration_step_item(src_ty)?
-                        .ok_or_else(|| SnapshotError::new("expected structural IterationStep"))?;
-                    let dst_item = resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        src_item,
-                    )?;
-                    dst.intern_iteration_step(dst_item)?
-                }
-                TypeKind::IterationStepTemplate { item } => {
-                    let dst_item = resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        *item,
-                    )?;
-                    dst.intern_iteration_step_template(dst_item)?
-                }
-                TypeKind::Optional { inner } => {
-                    let dst_inner = resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        *inner,
-                    )?;
-                    dst.intern_structural(TypeKind::Optional { inner: dst_inner })
-                }
-                TypeKind::Future { inner } => {
-                    let dst_inner = resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        *inner,
-                    )?;
-                    dst.intern_future(dst_inner)
-                }
-                TypeKind::Tuple { elements } => {
-                    let mut dst_elems = Vec::with_capacity(elements.len());
-                    for &el in elements {
-                        dst_elems.push(resolve_entry(
-                            dst,
-                            src,
-                            src_snap,
-                            src_structural,
-                            resolved,
-                            visiting,
-                            el,
-                        )?);
-                    }
-                    dst.intern_structural(TypeKind::Tuple {
-                        elements: dst_elems,
-                    })
-                }
-                TypeKind::Function { params, ret } => {
-                    let mut dst_params = Vec::with_capacity(params.len());
-                    for &p in params {
-                        dst_params.push(resolve_entry(
-                            dst,
-                            src,
-                            src_snap,
-                            src_structural,
-                            resolved,
-                            visiting,
-                            p,
-                        )?);
-                    }
-                    let dst_ret = resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        *ret,
-                    )?;
-                    dst.intern_structural(TypeKind::Function {
-                        params: dst_params,
-                        ret: dst_ret,
-                    })
-                }
-                TypeKind::Effect {
-                    params,
-                    ret,
-                    is_async,
-                } if src_structural.contains(&src_ty) => {
-                    let mut dst_params = Vec::with_capacity(params.len());
-                    for &p in params {
-                        dst_params.push(resolve_entry(
-                            dst,
-                            src,
-                            src_snap,
-                            src_structural,
-                            resolved,
-                            visiting,
-                            p,
-                        )?);
-                    }
-                    let dst_ret = resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        *ret,
-                    )?;
-                    dst.intern_structural(TypeKind::Effect {
-                        params: dst_params,
-                        ret: dst_ret,
-                        is_async: *is_async,
-                    })
-                }
-                TypeKind::ErrorQualified { errors, inner } => {
-                    let mut dst_errs = Vec::with_capacity(errors.len());
-                    for &e in errors {
-                        dst_errs.push(resolve_entry(
-                            dst,
-                            src,
-                            src_snap,
-                            src_structural,
-                            resolved,
-                            visiting,
-                            e,
-                        )?);
-                    }
-                    let dst_inner = resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        *inner,
-                    )?;
-                    dst.intern_structural(TypeKind::ErrorQualified {
-                        errors: dst_errs,
-                        inner: dst_inner,
-                    })
-                }
-                TypeKind::EffectQualified { effects, inner } => {
-                    let mut dst_effs = Vec::with_capacity(effects.len());
-                    for &e in effects {
-                        dst_effs.push(resolve_entry(
-                            dst,
-                            src,
-                            src_snap,
-                            src_structural,
-                            resolved,
-                            visiting,
-                            e,
-                        )?);
-                    }
-                    let dst_inner = resolve_entry(
-                        dst,
-                        src,
-                        src_snap,
-                        src_structural,
-                        resolved,
-                        visiting,
-                        *inner,
-                    )?;
-                    dst.intern_structural(TypeKind::EffectQualified {
-                        effects: dst_effs,
-                        inner: dst_inner,
-                    })
-                }
-                other => {
-                    return Err(SnapshotError::new(format!(
-                        "unexpected unfinalized nominal descriptor during pool merge: {other:?}"
-                    )));
-                }
-            };
-            if !matches!(info.kind, TypeKind::Typealias { .. }) {
-                let dst_info = &mut dst.types[mapped.as_u32() as usize];
-                if dst_info.size == 0 && dst_info.align == 0 {
-                    dst_info.size = info.size;
-                    dst_info.align = info.align;
-                }
-            }
-            visiting.remove(&src_ty);
-            resolved[idx] = Some(mapped);
-            Ok(mapped)
-        }
-
-        let mut visiting = HashSet::new();
-        for raw_i in 0..src_snap.types.len() {
-            if resolved[raw_i].is_none() {
-                resolve_entry(
-                    self,
-                    src,
-                    &src_snap,
-                    &src_structural,
-                    &mut resolved,
-                    &mut visiting,
-                    TypeIndex::from_raw(raw_i as u32),
-                )?;
-            }
-        }
-
-        let type_map: Vec<TypeIndex> = resolved
-            .into_iter()
-            .map(|opt| opt.expect("every source TypeIndex resolved"))
-            .collect();
-
-        // Pass 3: Populate remapped `TypeKind` payloads on newly registered nominal types.
-        for &(src_ty, dst_ty) in &newly_added_nominals {
-            let remapped = match &src_snap.types[src_ty.as_u32() as usize].kind {
-                TypeKind::Struct { name, fields } => TypeKind::Struct {
-                    name: *name,
-                    fields: fields
-                        .iter()
-                        .map(|f| FieldInfo {
-                            name: f.name,
-                            ty: type_map[f.ty.as_u32() as usize],
-                            has_default: f.has_default,
-                            offset: f.offset,
-                        })
-                        .collect(),
-                },
-                TypeKind::Enum { name, variants } => TypeKind::Enum {
-                    name: *name,
-                    variants: variants
-                        .iter()
-                        .map(|v| VariantInfo {
-                            name: v.name,
-                            tag: v.tag,
-                            fields: v
-                                .fields
-                                .iter()
-                                .map(|f| FieldInfo {
-                                    name: f.name,
-                                    ty: type_map[f.ty.as_u32() as usize],
-                                    has_default: f.has_default,
-                                    offset: f.offset,
-                                })
-                                .collect(),
-                        })
-                        .collect(),
-                },
-                TypeKind::Newtype { name, inner } => TypeKind::Newtype {
-                    name: *name,
-                    inner: type_map[inner.as_u32() as usize],
-                },
-                TypeKind::Module { name } => TypeKind::Module { name: *name },
-                TypeKind::Trait {
-                    name,
-                    parents,
-                    assoc_types,
-                } => TypeKind::Trait {
-                    name: *name,
-                    parents: parents
-                        .iter()
-                        .map(|p| type_map[p.as_u32() as usize])
-                        .collect(),
-                    assoc_types: assoc_types
-                        .iter()
-                        .map(|(aname, aty)| (*aname, type_map[aty.as_u32() as usize]))
-                        .collect(),
-                },
-                TypeKind::Effect {
-                    params,
-                    ret,
-                    is_async,
-                } => TypeKind::Effect {
-                    params: params
-                        .iter()
-                        .map(|p| type_map[p.as_u32() as usize])
-                        .collect(),
-                    ret: type_map[ret.as_u32() as usize],
-                    is_async: *is_async,
-                },
-                other => other.clone(),
-            };
-            self.types[dst_ty.as_u32() as usize].kind = remapped;
-        }
-
-        // Also sync bootstrap `Iterator` / `IntoIterator` `assoc_types` if `self` started from
-        // `with_intrinsics()` (where well-known traits initially had empty `assoc_types` / `parents`)!
-        for &known_name in crate::WellKnownTraits::NAMES {
-            let sid = str_interner::intern(known_name);
-            if let Some(src_wk_idx) = src_snap.types.iter().position(|t| {
-                t.kind.trait_name() == Some(sid)
-                    && t.type_id.hi() == crate::identity::BOOTSTRAP_NAMESPACE
-            }) {
-                let src_wk_tid = src_snap.types[src_wk_idx].type_id;
-                if let Some(&dst_wk_ty) = self.id_to_index.get(&src_wk_tid)
-                    && let TypeKind::Trait {
-                        parents: src_parents,
-                        assoc_types: src_assocs,
-                        ..
-                    } = &src_snap.types[src_wk_idx].kind
-                {
-                    let mapped_parents: Vec<TypeIndex> = src_parents
-                        .iter()
-                        .map(|p| type_map[p.as_u32() as usize])
-                        .collect();
-                    let mapped_assocs: Vec<(str_interner::StrId, TypeIndex)> = src_assocs
-                        .iter()
-                        .map(|(n, t)| (*n, type_map[t.as_u32() as usize]))
-                        .collect();
-                    if let TypeKind::Trait {
-                        parents: dst_parents,
-                        assoc_types: dst_assocs,
-                        ..
-                    } = &mut self.types[dst_wk_ty.as_u32() as usize].kind
-                    {
-                        if dst_parents.is_empty() && !mapped_parents.is_empty() {
-                            *dst_parents = mapped_parents;
-                        }
-                        if dst_assocs.is_empty() && !mapped_assocs.is_empty() {
-                            *dst_assocs = mapped_assocs;
-                        }
-                    }
-                }
-            }
-        }
-
-        self.future_index_dirty = true;
-        self.concrete_types
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-
-        if let Some(dst_input) = self.identity_input.as_mut() {
-            dst_input.declarations.extend(new_declarations);
-        }
-
-        // Pass 4: Append isolated lexical scopes (`ScopeContext`).
-        let scope_base = u32::try_from(self.scopes.len())
-            .map_err(|_| SnapshotError::new("merged scope count overflow"))?;
         let mut next_scope_pkg = self
             .scope_packages
             .iter()
             .copied()
             .max()
             .map_or(0, |m| m + 1);
-        let mut scope_pkg_map: HashMap<u32, u32> = HashMap::new();
-        for sc in &src_snap.scopes {
-            let dst_pkg = *scope_pkg_map.entry(sc.package).or_insert_with(|| {
-                let allocated = next_scope_pkg;
-                next_scope_pkg += 1;
-                allocated
-            });
-            self.scope_packages.insert(dst_pkg);
-            self.scopes.push(ScopeContext {
-                parent: sc.parent.map(|p| p + scope_base),
-                package: dst_pkg,
-                assoc_type: sc.assoc_type.map(|t| type_map[t.as_u32() as usize]),
-            });
-        }
 
-        // Pass 5: Merge `TraitDispatchSchema`s, `AssociatedTypeDefault`s, and `AssociatedTypeBinding`s.
-        for schema in &src_snap.trait_schemas {
-            let dst_trait = type_map[schema.trait_type.as_u32() as usize];
-            if self.trait_schemas.iter().any(|s| s.trait_type == dst_trait) {
-                continue;
+        let well_known_sids: [str_interner::StrId; 9] =
+            std::array::from_fn(|i| str_interner::intern(crate::WellKnownTraits::NAMES[i]));
+
+        let mut out_mappings = Vec::with_capacity(sources.len());
+
+        for &src in sources {
+            let src_input = src.identity_input.as_ref().unwrap();
+
+            let mut identity_pkg_map = Vec::with_capacity(src_input.packages.len());
+            {
+                let dst_input = self.identity_input.as_mut().unwrap();
+                if dst_input.schema != src_input.schema {
+                    return Err(SnapshotError::new("incompatible TypeIdentityInput schema"));
+                }
+                for pkg in &src_input.packages {
+                    if let Some(pos) = dst_input.packages.iter().position(|existing| {
+                        existing.identity == pkg.identity
+                            && existing.qualified_name == pkg.qualified_name
+                            && existing.version == pkg.version
+                    }) {
+                        identity_pkg_map.push(pos as u32);
+                    } else {
+                        let idx = dst_input.packages.len() as u32;
+                        dst_input.packages.push(pkg.clone());
+                        identity_pkg_map.push(idx);
+                    }
+                }
             }
-            let mut slots = Vec::with_capacity(schema.slots.len());
-            for slot in &schema.slots {
-                slots.push(TraitMethodKey {
-                    trait_owner: type_map[slot.trait_owner.as_u32() as usize],
-                    name: slot.name,
-                    signature: slot
-                        .signature
-                        .as_ref()
-                        .map(|sig| remap_trait_sig(sig, &type_map))
-                        .transpose()?,
+
+            let mut src_is_structural = vec![false; src.types.len()];
+            for &ty in &src.structural_types {
+                if let Some(slot) = src_is_structural.get_mut(ty.as_u32() as usize) {
+                    *slot = true;
+                }
+            }
+            let src_decl_by_ty: HashMap<TypeIndex, &NominalTypeProvenance> = src_input
+                .declarations
+                .iter()
+                .map(|d| (d.type_index, d))
+                .collect();
+
+            let mut resolved: Vec<Option<TypeIndex>> = vec![None; src.types.len()];
+            let mut newly_added_nominals: Vec<(TypeIndex, TypeIndex)> = Vec::new();
+            let mut new_declarations: Vec<NominalTypeProvenance> = Vec::new();
+
+            // Pass 1: Match or allocate every non-structural, non-alias type carrying a nonzero stable `TypeId`.
+            for (raw_i, info) in src.types.iter().enumerate() {
+                let src_ty = TypeIndex::from_raw(raw_i as u32);
+                if matches!(info.kind, TypeKind::Typealias { .. })
+                    || src_is_structural[raw_i]
+                    || info.type_id == TypeId::ZERO
+                {
+                    continue;
+                }
+                if let Some(&existing) = self.id_to_index.get(&info.type_id) {
+                    resolved[raw_i] = Some(existing);
+                } else {
+                    let decl = src_decl_by_ty.get(&src_ty).ok_or_else(|| {
+                        SnapshotError::new("missing NominalTypeProvenance for merged nominal type")
+                    })?;
+                    let dst_pkg_idx = identity_pkg_map[decl.package as usize];
+                    let incoming_disc = std::mem::discriminant(&info.kind);
+                    let decl_key = (dst_pkg_idx, decl.path.clone(), incoming_disc);
+                    if let Some(&prev_ty) = decl_index.get(&decl_key) {
+                        let dst_input = self.identity_input.as_ref().unwrap();
+                        let pkg_name = &dst_input.packages[dst_pkg_idx as usize].qualified_name;
+                        return Err(SnapshotError::new(format!(
+                            "nominal TypeId mismatch across separate compilation for `{pkg_name}`::{:?}: existing {:?} ({:?}) vs incoming {:?} ({:?})",
+                            decl.path,
+                            self.get(prev_ty).type_id,
+                            self.get(prev_ty).kind,
+                            info.type_id,
+                            info.kind,
+                        )));
+                    }
+                    let placeholder_kind = match &info.kind {
+                        TypeKind::Module { name } => TypeKind::Module { name: *name },
+                        _ => TypeKind::Intrinsic(crate::Intrinsic::Unit),
+                    };
+                    let new_dst = self.push(TypeInfo {
+                        kind: placeholder_kind,
+                        type_id: info.type_id,
+                        size: info.size,
+                        align: info.align,
+                    });
+                    decl_index.insert(decl_key, new_dst);
+                    resolved[raw_i] = Some(new_dst);
+                    newly_added_nominals.push((src_ty, new_dst));
+                    new_declarations.push(NominalTypeProvenance {
+                        type_index: new_dst,
+                        package: dst_pkg_idx,
+                        path: decl.path.clone(),
+                        last_stable_version: decl.last_stable_version.clone(),
+                    });
+                }
+            }
+
+            // Pass 2: Resolve `AssociatedType` binders, structural types, and transparent `Typealias`es.
+            #[allow(clippy::too_many_arguments)]
+            fn resolve_entry(
+                dst: &mut TypePool,
+                src: &TypePool,
+                src_is_structural: &[bool],
+                assoc_binder_index: &mut HashMap<(TypeIndex, str_interner::StrId), TypeIndex>,
+                resolved: &mut [Option<TypeIndex>],
+                visiting: &mut HashSet<TypeIndex>,
+                src_ty: TypeIndex,
+            ) -> Result<TypeIndex, SnapshotError> {
+                let idx = src_ty.as_u32() as usize;
+                if let Some(done) = resolved
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| SnapshotError::new("TypeIndex out of range during pool merge"))?
+                {
+                    return Ok(done);
+                }
+                if !visiting.insert(src_ty) {
+                    return Err(SnapshotError::new(
+                        "cyclic non-nominal descriptor during pool merge",
+                    ));
+                }
+                let info = &src.types[idx];
+                let mapped = match &info.kind {
+                    TypeKind::Typealias { target, .. } => {
+                        let canon = src.canonical_type(*target).ok_or_else(|| {
+                            SnapshotError::new("invalid Typealias target in source pool")
+                        })?;
+                        resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            canon,
+                        )?
+                    }
+                    TypeKind::AssociatedType { trait_owner, name } => {
+                        let dst_owner = resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            *trait_owner,
+                        )?;
+                        if let Some(&existing) = assoc_binder_index.get(&(dst_owner, *name)) {
+                            existing
+                        } else {
+                            let added = dst.push(TypeInfo {
+                                kind: TypeKind::AssociatedType {
+                                    trait_owner: dst_owner,
+                                    name: *name,
+                                },
+                                type_id: TypeId::ZERO,
+                                size: 0,
+                                align: 0,
+                            });
+                            assoc_binder_index.insert((dst_owner, *name), added);
+                            added
+                        }
+                    }
+                    TypeKind::Enum { .. } if src_is_structural[idx] => {
+                        let src_item = src.validate_iteration_step_item(src_ty)?;
+                        let dst_item = resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            src_item,
+                        )?;
+                        dst.intern_iteration_step(dst_item)?
+                    }
+                    TypeKind::IterationStepTemplate { item } => {
+                        let dst_item = resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            *item,
+                        )?;
+                        dst.intern_iteration_step_template(dst_item)?
+                    }
+                    TypeKind::Optional { inner } => {
+                        let dst_inner = resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            *inner,
+                        )?;
+                        dst.intern_structural(TypeKind::Optional { inner: dst_inner })
+                    }
+                    TypeKind::Future { inner } => {
+                        let dst_inner = resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            *inner,
+                        )?;
+                        dst.intern_future(dst_inner)
+                    }
+                    TypeKind::Tuple { elements } => {
+                        let mut dst_elems = Vec::with_capacity(elements.len());
+                        for &el in elements {
+                            dst_elems.push(resolve_entry(
+                                dst,
+                                src,
+                                src_is_structural,
+                                assoc_binder_index,
+                                resolved,
+                                visiting,
+                                el,
+                            )?);
+                        }
+                        dst.intern_structural(TypeKind::Tuple {
+                            elements: dst_elems,
+                        })
+                    }
+                    TypeKind::Function { params, ret } => {
+                        let mut dst_params = Vec::with_capacity(params.len());
+                        for &p in params {
+                            dst_params.push(resolve_entry(
+                                dst,
+                                src,
+                                src_is_structural,
+                                assoc_binder_index,
+                                resolved,
+                                visiting,
+                                p,
+                            )?);
+                        }
+                        let dst_ret = resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            *ret,
+                        )?;
+                        dst.intern_structural(TypeKind::Function {
+                            params: dst_params,
+                            ret: dst_ret,
+                        })
+                    }
+                    TypeKind::Effect {
+                        params,
+                        ret,
+                        is_async,
+                    } if src_is_structural[idx] => {
+                        let mut dst_params = Vec::with_capacity(params.len());
+                        for &p in params {
+                            dst_params.push(resolve_entry(
+                                dst,
+                                src,
+                                src_is_structural,
+                                assoc_binder_index,
+                                resolved,
+                                visiting,
+                                p,
+                            )?);
+                        }
+                        let dst_ret = resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            *ret,
+                        )?;
+                        dst.intern_structural(TypeKind::Effect {
+                            params: dst_params,
+                            ret: dst_ret,
+                            is_async: *is_async,
+                        })
+                    }
+                    TypeKind::ErrorQualified { errors, inner } => {
+                        let mut dst_errs = Vec::with_capacity(errors.len());
+                        for &e in errors {
+                            dst_errs.push(resolve_entry(
+                                dst,
+                                src,
+                                src_is_structural,
+                                assoc_binder_index,
+                                resolved,
+                                visiting,
+                                e,
+                            )?);
+                        }
+                        let dst_inner = resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            *inner,
+                        )?;
+                        dst.intern_structural(TypeKind::ErrorQualified {
+                            errors: dst_errs,
+                            inner: dst_inner,
+                        })
+                    }
+                    TypeKind::EffectQualified { effects, inner } => {
+                        let mut dst_effs = Vec::with_capacity(effects.len());
+                        for &e in effects {
+                            dst_effs.push(resolve_entry(
+                                dst,
+                                src,
+                                src_is_structural,
+                                assoc_binder_index,
+                                resolved,
+                                visiting,
+                                e,
+                            )?);
+                        }
+                        let dst_inner = resolve_entry(
+                            dst,
+                            src,
+                            src_is_structural,
+                            assoc_binder_index,
+                            resolved,
+                            visiting,
+                            *inner,
+                        )?;
+                        dst.intern_structural(TypeKind::EffectQualified {
+                            effects: dst_effs,
+                            inner: dst_inner,
+                        })
+                    }
+                    other => {
+                        return Err(SnapshotError::new(format!(
+                            "unexpected unfinalized nominal descriptor during pool merge: {other:?}"
+                        )));
+                    }
+                };
+                if !matches!(info.kind, TypeKind::Typealias { .. }) {
+                    let dst_info = &mut dst.types[mapped.as_u32() as usize];
+                    if dst_info.size == 0 && dst_info.align == 0 {
+                        dst_info.size = info.size;
+                        dst_info.align = info.align;
+                    }
+                }
+                visiting.remove(&src_ty);
+                resolved[idx] = Some(mapped);
+                Ok(mapped)
+            }
+
+            // First populate all nominal payloads BEFORE resolving `IterationStep`s of subsequent
+            // packages? Wait: `resolve_entry` in Pass 2 only needs `TypeIndex`es for fields in Pass 3,
+            // EXCEPT `intern_iteration_step(dst_item)` checks `dst.is_static_associated_type(dst_item)`,
+            // which inspects `dst.types[dst_item].kind` (`Placeholder` `Intrinsic(Unit)` IS static,
+            // whereas `Trait` / `AssociatedType` is NOT static)! Wait: what if `dst_item` in Pass 1 was
+            // a newly added `Trait` whose placeholder was `Intrinsic(Unit)`?!
+            // Look! Setting `Trait` placeholder to `TypeKind::Trait { name, parents: Vec::new(), assoc_types: Vec::new() }`
+            // (which has no unmapped child indices!) ensures `is_static_associated_type` is exact even before Pass 3!
+            for &(src_ty, dst_ty) in &newly_added_nominals {
+                if let TypeKind::Trait { name, .. } = &src.types[src_ty.as_u32() as usize].kind {
+                    self.types[dst_ty.as_u32() as usize].kind = TypeKind::Trait {
+                        name: *name,
+                        parents: Vec::new(),
+                        assoc_types: Vec::new(),
+                    };
+                }
+            }
+
+            let mut visiting = HashSet::new();
+            for raw_i in 0..src.types.len() {
+                if resolved[raw_i].is_none() {
+                    resolve_entry(
+                        self,
+                        src,
+                        &src_is_structural,
+                        &mut assoc_binder_index,
+                        &mut resolved,
+                        &mut visiting,
+                        TypeIndex::from_raw(raw_i as u32),
+                    )?;
+                }
+            }
+
+            let type_map: Vec<TypeIndex> = resolved
+                .into_iter()
+                .map(|opt| opt.expect("every source TypeIndex resolved"))
+                .collect();
+
+            // Pass 3: Populate remapped `TypeKind` payloads on newly registered nominal types.
+            for &(src_ty, dst_ty) in &newly_added_nominals {
+                let remapped = match &src.types[src_ty.as_u32() as usize].kind {
+                    TypeKind::Struct { name, fields } => TypeKind::Struct {
+                        name: *name,
+                        fields: fields
+                            .iter()
+                            .map(|f| FieldInfo {
+                                name: f.name,
+                                ty: type_map[f.ty.as_u32() as usize],
+                                has_default: f.has_default,
+                                offset: f.offset,
+                            })
+                            .collect(),
+                    },
+                    TypeKind::Enum { name, variants } => TypeKind::Enum {
+                        name: *name,
+                        variants: variants
+                            .iter()
+                            .map(|v| VariantInfo {
+                                name: v.name,
+                                tag: v.tag,
+                                fields: v
+                                    .fields
+                                    .iter()
+                                    .map(|f| FieldInfo {
+                                        name: f.name,
+                                        ty: type_map[f.ty.as_u32() as usize],
+                                        has_default: f.has_default,
+                                        offset: f.offset,
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                    },
+                    TypeKind::Newtype { name, inner } => TypeKind::Newtype {
+                        name: *name,
+                        inner: type_map[inner.as_u32() as usize],
+                    },
+                    TypeKind::Module { name } => TypeKind::Module { name: *name },
+                    TypeKind::Trait {
+                        name,
+                        parents,
+                        assoc_types,
+                    } => TypeKind::Trait {
+                        name: *name,
+                        parents: parents
+                            .iter()
+                            .map(|p| type_map[p.as_u32() as usize])
+                            .collect(),
+                        assoc_types: assoc_types
+                            .iter()
+                            .map(|(aname, aty)| (*aname, type_map[aty.as_u32() as usize]))
+                            .collect(),
+                    },
+                    TypeKind::Effect {
+                        params,
+                        ret,
+                        is_async,
+                    } => TypeKind::Effect {
+                        params: params
+                            .iter()
+                            .map(|p| type_map[p.as_u32() as usize])
+                            .collect(),
+                        ret: type_map[ret.as_u32() as usize],
+                        is_async: *is_async,
+                    },
+                    other => other.clone(),
+                };
+                self.types[dst_ty.as_u32() as usize].kind = remapped;
+            }
+
+            // Sync bootstrap `Iterator` / `IntoIterator` `assoc_types` if `self` started from `with_intrinsics()`.
+            for &sid in &well_known_sids {
+                let search_end =
+                    (crate::Intrinsic::COUNT + crate::WellKnownTraits::NAMES.len() + 8)
+                        .min(src.types.len());
+                let src_wk_opt = src.types[..search_end]
+                    .iter()
+                    .position(|t| {
+                        t.kind.trait_name() == Some(sid)
+                            && t.type_id.hi() == crate::identity::BOOTSTRAP_NAMESPACE
+                    })
+                    .or_else(|| {
+                        src.types[search_end..]
+                            .iter()
+                            .position(|t| {
+                                t.kind.trait_name() == Some(sid)
+                                    && t.type_id.hi() == crate::identity::BOOTSTRAP_NAMESPACE
+                            })
+                            .map(|off| search_end + off)
+                    });
+                if let Some(src_wk_idx) = src_wk_opt {
+                    let src_wk_tid = src.types[src_wk_idx].type_id;
+                    if let Some(&dst_wk_ty) = self.id_to_index.get(&src_wk_tid)
+                        && let TypeKind::Trait {
+                            parents: src_parents,
+                            assoc_types: src_assocs,
+                            ..
+                        } = &src.types[src_wk_idx].kind
+                        && let TypeKind::Trait {
+                            parents: dst_parents,
+                            assoc_types: dst_assocs,
+                            ..
+                        } = &mut self.types[dst_wk_ty.as_u32() as usize].kind
+                    {
+                        if dst_parents.is_empty() && !src_parents.is_empty() {
+                            *dst_parents = src_parents
+                                .iter()
+                                .map(|p| type_map[p.as_u32() as usize])
+                                .collect();
+                        }
+                        if dst_assocs.is_empty() && !src_assocs.is_empty() {
+                            *dst_assocs = src_assocs
+                                .iter()
+                                .map(|(n, t)| (*n, type_map[t.as_u32() as usize]))
+                                .collect();
+                        }
+                    }
+                }
+            }
+
+            self.concrete_types
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+
+            if let Some(dst_input) = self.identity_input.as_mut() {
+                dst_input.declarations.extend(new_declarations);
+            }
+
+            // Pass 4: Append isolated lexical scopes (`ScopeContext`).
+            let scope_base = u32::try_from(self.scopes.len())
+                .map_err(|_| SnapshotError::new("merged scope count overflow"))?;
+            let mut scope_pkg_map: HashMap<u32, u32> = HashMap::new();
+            for sc in &src.scopes {
+                let dst_pkg = *scope_pkg_map.entry(sc.package).or_insert_with(|| {
+                    let allocated = next_scope_pkg;
+                    next_scope_pkg += 1;
+                    allocated
+                });
+                self.scope_packages.insert(dst_pkg);
+                self.scopes.push(ScopeContext {
+                    parent: sc.parent.map(|p| p + scope_base),
+                    package: dst_pkg,
+                    assoc_type: sc.assoc_type.map(|t| type_map[t.as_u32() as usize]),
                 });
             }
-            self.trait_schemas.push(TraitDispatchSchema {
-                trait_type: dst_trait,
-                slots,
-            });
-        }
 
-        for def in &src_snap.associated_defaults {
-            let dst_owner = type_map[def.trait_owner.as_u32() as usize];
-            if self
-                .associated_defaults
-                .iter()
-                .any(|d| d.trait_owner == dst_owner && d.name == def.name)
-            {
-                continue;
+            // Pass 5: Merge `TraitDispatchSchema`s and `AssociatedTypeDefault`s.
+            for schema in &src.trait_schemas {
+                let dst_trait = type_map[schema.trait_type.as_u32() as usize];
+                if !trait_schema_owners.insert(dst_trait) {
+                    continue;
+                }
+                let mut slots = Vec::with_capacity(schema.slots.len());
+                for slot in &schema.slots {
+                    slots.push(TraitMethodKey {
+                        trait_owner: type_map[slot.trait_owner.as_u32() as usize],
+                        name: slot.name,
+                        signature: slot
+                            .signature
+                            .as_ref()
+                            .map(|sig| remap_trait_sig(sig, &type_map))
+                            .transpose()?,
+                    });
+                }
+                self.trait_schemas.push(TraitDispatchSchema {
+                    trait_type: dst_trait,
+                    slots,
+                });
             }
-            self.associated_defaults.push(AssociatedTypeDefault {
-                trait_owner: dst_owner,
-                name: def.name,
-                expression: remap_assoc_expr(&def.expression, &type_map)?,
+
+            for def in &src.associated_defaults {
+                let dst_owner = type_map[def.trait_owner.as_u32() as usize];
+                if !assoc_default_keys.insert((dst_owner, def.name)) {
+                    continue;
+                }
+                self.associated_defaults.push(AssociatedTypeDefault {
+                    trait_owner: dst_owner,
+                    name: def.name,
+                    expression: remap_assoc_expr(&def.expression, &type_map)?,
+                });
+            }
+
+            out_mappings.push(MergedPoolMapping {
+                type_map,
+                scope_base,
+                scope_pkg_map,
             });
         }
 
-        // Note: `AssociatedTypeBinding`s are installed atomically alongside their exact
-        // `TraitImplRecord` in `install_merged_dispatch` so `TypePool::validate()` holds
-        // both before any modules load and after every incremental module load!
         let finalized_input = self
             .identity_input
             .take()
             .expect("initialized identity_input");
         self.finalize_type_identities(finalized_input)
             .map_err(|e| SnapshotError::new(e.to_string()))?;
-        self.validate()?;
 
-        Ok(MergedPoolMapping {
-            type_map,
-            scope_base,
-            scope_pkg_map,
-        })
+        Ok(out_mappings)
     }
 
     /// Incrementally publish [`MethodSlot`]s, [`TraitImplRecord`]s, and [`VTable`]s from `src`
@@ -760,7 +830,20 @@ impl TypePool {
         func_map: &HashMap<u32, u32>,
         state: &mut MergedDispatchState,
     ) -> Result<bool, SnapshotError> {
-        let src_snap = src.snapshot();
+        self.install_merged_dispatch_with(src, mapping, |fid| func_map.get(&fid).copied(), state)
+    }
+
+    /// Zero-copy variant of [`Self::install_merged_dispatch`] parameterized by a function-ID resolver.
+    pub fn install_merged_dispatch_with<F>(
+        &mut self,
+        src: &TypePool,
+        mapping: &MergedPoolMapping,
+        resolve_func: F,
+        state: &mut MergedDispatchState,
+    ) -> Result<bool, SnapshotError>
+    where
+        F: Fn(u32) -> Option<u32>,
+    {
         let mut changed = false;
 
         let remap_slot =
@@ -776,13 +859,16 @@ impl TypePool {
                 })
             };
 
-        for (src_ty_idx, slots) in src_snap.methods.iter().enumerate() {
+        for (src_ty_idx, slots) in src.methods.iter().enumerate() {
+            if slots.is_empty() {
+                continue;
+            }
             let dst_ty = mapping.type_map[src_ty_idx];
             for (slot_idx, slot) in slots.iter().enumerate() {
                 if state.installed_methods.contains(&(src_ty_idx, slot_idx)) {
                     continue;
                 }
-                let Some(&dst_fid) = func_map.get(&slot.func_id) else {
+                let Some(dst_fid) = resolve_func(slot.func_id) else {
                     continue;
                 };
                 state.installed_methods.insert((src_ty_idx, slot_idx));
@@ -804,14 +890,14 @@ impl TypePool {
             }
         }
 
-        for (impl_idx, record) in src_snap.trait_impls.iter().enumerate() {
+        for (impl_idx, record) in src.trait_impls.iter().enumerate() {
             if state.installed_trait_impls.contains(&impl_idx) {
                 continue;
             }
             if !record
                 .methods
                 .iter()
-                .all(|m| func_map.contains_key(&m.func_id))
+                .all(|m| resolve_func(m.func_id).is_some())
             {
                 continue;
             }
@@ -821,7 +907,7 @@ impl TypePool {
             let dst_vis = record.visible_scope.map(|s| mapping.map_scope(s));
             let mut methods = Vec::with_capacity(record.methods.len());
             for m in &record.methods {
-                methods.push(remap_slot(m, func_map[&m.func_id])?);
+                methods.push(remap_slot(m, resolve_func(m.func_id).unwrap())?);
             }
             if dst_vis.is_none()
                 && let Some(existing) = self.trait_impls.iter_mut().find(|existing| {
@@ -844,7 +930,7 @@ impl TypePool {
                 implementor: dst_impl,
                 methods,
             });
-            for bind in &src_snap.associated_bindings {
+            for bind in &src.associated_bindings {
                 if bind.implementor != record.implementor
                     || bind.trait_type != record.trait_type
                     || bind.visible_scope != record.visible_scope
@@ -876,11 +962,11 @@ impl TypePool {
             changed = true;
         }
 
-        for (vt_idx, table) in src_snap.vtables.iter().enumerate() {
+        for (vt_idx, table) in src.vtables.iter().enumerate() {
             if state.installed_vtables.contains(&vt_idx) {
                 continue;
             }
-            if !table.entries.iter().all(|fid| func_map.contains_key(fid)) {
+            if !table.entries.iter().all(|&fid| resolve_func(fid).is_some()) {
                 continue;
             }
             state.installed_vtables.insert(vt_idx);
@@ -896,7 +982,11 @@ impl TypePool {
             {
                 continue;
             }
-            let entries = table.entries.iter().map(|fid| func_map[fid]).collect();
+            let entries = table
+                .entries
+                .iter()
+                .map(|&fid| resolve_func(fid).unwrap())
+                .collect();
             self.vtables.push(VTable {
                 visible_scope: dst_vis,
                 trait_type: dst_trait,
@@ -904,6 +994,10 @@ impl TypePool {
                 entries,
             });
             changed = true;
+        }
+
+        if changed {
+            self.mark_mutated();
         }
 
         Ok(changed)
@@ -1028,5 +1122,37 @@ mod tests {
         assert!(vm_pool.method_accessible(slot, map_a.map_scope(0)).unwrap());
         assert!(!vm_pool.method_accessible(slot, map_b.map_scope(0)).unwrap());
         vm_pool.validate().unwrap();
+    }
+
+    #[test]
+    fn batch_merge_matches_sequential_identities_and_deduplicates_across_batch() {
+        let (pool_a, a_ty) = make_pkg_pool("org.demo/pkg_a", 0xAA, "SharedBox", None);
+        let (pool_b, b_ty) = make_pkg_pool("org.demo/pkg_b", 0xBB, "ConsumerB", Some(&pool_a));
+        let (pool_c, c_ty) = make_pkg_pool("org.demo/pkg_c", 0xCC, "ConsumerC", Some(&pool_a));
+
+        let mut batch_pool = TypePool::with_intrinsics();
+        let mappings = batch_pool
+            .merge_types_and_scopes_batch(&[&pool_a, &pool_b, &pool_c])
+            .unwrap();
+        assert_eq!(mappings.len(), 3);
+
+        let dst_a = mappings[0].map_type(a_ty).unwrap();
+        let TypeKind::Struct { fields: fb, .. } =
+            &batch_pool.get(mappings[1].map_type(b_ty).unwrap()).kind
+        else {
+            panic!("expected ConsumerB struct");
+        };
+        let TypeKind::Struct { fields: fc, .. } =
+            &batch_pool.get(mappings[2].map_type(c_ty).unwrap()).kind
+        else {
+            panic!("expected ConsumerC struct");
+        };
+        assert_eq!(fb[0].ty, dst_a);
+        assert_eq!(fc[0].ty, dst_a);
+        assert_eq!(
+            batch_pool.stable_type_id(dst_a).unwrap(),
+            pool_a.stable_type_id(a_ty).unwrap()
+        );
+        batch_pool.validate().unwrap();
     }
 }

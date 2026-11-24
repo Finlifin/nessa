@@ -3,12 +3,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+use std::sync::atomic::Ordering;
+
 use str_interner::StrId;
 
 use crate::{
     FieldInfo, Intrinsic, MethodSlot, TraitImplRecord, TypeId, TypeIndex, TypeInfo, TypeKind,
     TypePool, VTable, WellKnownTraits, intrinsic_layout, intrinsic_type_id,
 };
+
+pub(crate) type StructuralKey = (u8, Vec<u32>);
 
 /// Owned registry contents in their original index order. Structural provenance
 /// is explicit: a nominal effect can have the same shape as an interned effect.
@@ -53,11 +57,39 @@ fn invalid(message: impl Into<String>) -> SnapshotError {
 impl TypePool {
     /// Validate a live registry before exposing it to an artifact consumer.
     pub fn validate(&self) -> Result<(), SnapshotError> {
-        self.snapshot().validate()?;
+        if self.is_validated_clean() {
+            return Ok(());
+        }
+        self.validate_raw_with_identity_flag(self.identity_input.is_some())?;
         self.validate_structural_provenance()?;
         self.validate_collection_layouts()?;
-        self.validate_type_identities()
-            .map_err(|error| invalid(error.to_string()))
+        self.validate_type_identities_checked()
+            .map_err(|error| invalid(error.to_string()))?;
+        if self.identity_known == crate::identity::known_traits(self) {
+            self.validated_clean.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_raw_with_identity_flag(
+        &self,
+        has_identity_input: bool,
+    ) -> Result<(), SnapshotError> {
+        PoolValidationView {
+            types: &self.types,
+            structural_types: &self.structural_types,
+            methods: &self.methods,
+            scopes: &self.scopes,
+            trait_impls: &self.trait_impls,
+            vtables: &self.vtables,
+            trait_schemas: &self.trait_schemas,
+            associated_bindings: &self.associated_bindings,
+            associated_defaults: &self.associated_defaults,
+            well_known: self.well_known,
+            null_type: self.null_type,
+            has_identity_input,
+        }
+        .validate()
     }
 
     pub fn snapshot(&self) -> TypePoolSnapshot {
@@ -93,6 +125,8 @@ impl TypePool {
         let mut pool = Self {
             types: snapshot.types,
             structural_types: snapshot.structural_types,
+            structural_index: HashMap::new(),
+            structural_index_dirty: true,
             future_types,
             future_index_dirty: false,
             id_to_index: HashMap::new(),
@@ -108,6 +142,7 @@ impl TypePool {
             null_type: snapshot.null_type,
             identity_input: snapshot.identity_input,
             identity_dirty: std::sync::atomic::AtomicBool::new(false),
+            validated_clean: std::sync::atomic::AtomicBool::new(false),
             identity_known: [TypeIndex::INVALID; 9],
             concrete_types: std::sync::Mutex::new(Vec::new()),
         };
@@ -120,27 +155,39 @@ impl TypePool {
         pool.id_to_index = pool
             .identity_lookup(&ids)
             .map_err(|error| invalid(error.to_string()))?;
-        pool.validate_structural_provenance()?;
+        pool.validate_structural_provenance_with_ids(&ids, pool.identity_input.is_some())?;
+        pool.ensure_structural_index();
         pool.validate_collection_layouts()?;
-        pool.validate_type_identities()
+        pool.validate_type_identities_checked()
             .map_err(|error| invalid(error.to_string()))?;
+        pool.validated_clean.store(true, Ordering::Release);
         Ok(pool)
     }
 
     fn validate_structural_provenance(&self) -> Result<(), SnapshotError> {
-        let mut seen = HashSet::new();
-        let mut normalized = HashSet::new();
+        let ids: Vec<TypeId> = self.types.iter().map(|info| info.type_id).collect();
+        self.validate_structural_provenance_with_ids(&ids, self.identity_input.is_some())
+    }
+
+    pub(crate) fn validate_structural_provenance_with_ids(
+        &self,
+        ids: &[TypeId],
+        has_identity_input: bool,
+    ) -> Result<(), SnapshotError> {
+        let mut seen = HashSet::with_capacity(self.structural_types.len());
+        let mut normalized = HashSet::with_capacity(self.structural_types.len());
         for &index in &self.structural_types {
             if !seen.insert(index) {
                 return Err(invalid("duplicate structural provenance index"));
             }
-            let kind = &self.types[index.as_u32() as usize].kind;
+            let raw_idx = index.as_u32() as usize;
+            let kind = &self.types[raw_idx].kind;
             if matches!(kind, TypeKind::Enum { .. }) {
-                self.validate_iteration_step_item(index)?;
+                self.validate_iteration_step_item_with_id(index, ids[raw_idx], has_identity_input)?;
             } else if let TypeKind::IterationStepTemplate { item } = kind {
                 let info = self.get(index);
                 if self.is_static_associated_type(*item)
-                    || info.type_id != TypeId::ZERO
+                    || ids[raw_idx] != TypeId::ZERO
                     || info.size != 0
                     || info.align != 0
                 {
@@ -182,11 +229,12 @@ impl TypePool {
                     "IterationStep template lacks structural provenance",
                 ));
             }
-            if info.type_id == TypeId::ZERO {
+            let type_id = ids[index];
+            if type_id == TypeId::ZERO {
                 continue;
             }
             let index = TypeIndex::from_raw(index as u32);
-            if let Some(previous) = identities.insert(info.type_id, index)
+            if let Some(previous) = identities.insert(type_id, index)
                 && self.canonical_type(previous) != self.canonical_type(index)
             {
                 return Err(invalid("conflicting nonzero type identity"));
@@ -196,7 +244,42 @@ impl TypePool {
     }
 }
 
+struct PoolValidationView<'a> {
+    types: &'a [TypeInfo],
+    structural_types: &'a [TypeIndex],
+    methods: &'a [Vec<MethodSlot>],
+    scopes: &'a [crate::ScopeContext],
+    trait_impls: &'a [TraitImplRecord],
+    vtables: &'a [VTable],
+    trait_schemas: &'a [crate::TraitDispatchSchema],
+    associated_bindings: &'a [crate::AssociatedTypeBinding],
+    associated_defaults: &'a [crate::AssociatedTypeDefault],
+    well_known: WellKnownTraits,
+    null_type: TypeIndex,
+    has_identity_input: bool,
+}
+
 impl TypePoolSnapshot {
+    pub(crate) fn validate(&self) -> Result<(), SnapshotError> {
+        PoolValidationView {
+            types: &self.types,
+            structural_types: &self.structural_types,
+            methods: &self.methods,
+            scopes: &self.scopes,
+            trait_impls: &self.trait_impls,
+            vtables: &self.vtables,
+            trait_schemas: &self.trait_schemas,
+            associated_bindings: &self.associated_bindings,
+            associated_defaults: &self.associated_defaults,
+            well_known: self.well_known,
+            null_type: self.null_type,
+            has_identity_input: self.identity_input.is_some(),
+        }
+        .validate()
+    }
+}
+
+impl PoolValidationView<'_> {
     fn index(&self, ty: TypeIndex) -> Result<usize, SnapshotError> {
         let index = ty.as_u32() as usize;
         if index >= self.types.len() {
@@ -258,7 +341,7 @@ impl TypePoolSnapshot {
     }
 
     fn method(&self, method: &MethodSlot, packages: &HashSet<u32>) -> Result<(), SnapshotError> {
-        crate::access::validate_method(&self.scopes, method, packages)?;
+        crate::access::validate_method(self.scopes, method, packages)?;
         self.name(method.name)?;
         if let Some(ty) = method.trait_impl {
             self.trait_index(ty)?;
@@ -275,8 +358,8 @@ impl TypePoolSnapshot {
                 "missing intrinsic prefix or invalid method table count",
             ));
         }
-        crate::access::validate_scopes(&self.scopes)?;
-        for scope in &self.scopes {
+        crate::access::validate_scopes(self.scopes)?;
+        for scope in self.scopes {
             if let Some(ty) = scope.assoc_type {
                 self.index(ty)?;
                 if matches!(
@@ -406,7 +489,7 @@ impl TypePoolSnapshot {
                 }
             }
         }
-        for &ty in &self.structural_types {
+        for &ty in self.structural_types {
             self.index(ty)?;
         }
         let known = [
@@ -436,16 +519,16 @@ impl TypePoolSnapshot {
             return Err(invalid("invalid canonical null descriptor"));
         }
         let packages = self.scopes.iter().map(|scope| scope.package).collect();
-        for methods in &self.methods {
+        for methods in self.methods {
             for method in methods {
                 self.method(method, &packages)?;
             }
         }
         let mut impl_pairs = HashSet::new();
-        for record in &self.trait_impls {
+        for record in self.trait_impls {
             self.index(record.implementor)?;
             self.trait_index(record.trait_type)?;
-            crate::traits::validate_record_scope(&self.scopes, record)?;
+            crate::traits::validate_record_scope(self.scopes, record)?;
             let pair = (
                 self.canonical_index(record.trait_type)?,
                 self.canonical_index(record.implementor)?,
@@ -474,7 +557,7 @@ impl TypePoolSnapshot {
             }
         }
         let mut vtable_pairs = HashSet::new();
-        for table in &self.vtables {
+        for table in self.vtables {
             self.index(table.implementor)?;
             self.trait_index(table.trait_type)?;
             let pair = (
@@ -489,20 +572,20 @@ impl TypePoolSnapshot {
             }
         }
         crate::associated_defaults::validate_defaults(
-            &self.types,
-            &self.associated_defaults,
+            self.types,
+            self.associated_defaults,
             true,
-            self.identity_input.is_some(),
+            self.has_identity_input,
         )?;
         crate::associated::validate_bindings(
-            &self.types,
-            &self.trait_impls,
-            &self.associated_bindings,
+            self.types,
+            self.trait_impls,
+            self.associated_bindings,
             !self.associated_bindings.is_empty()
                 || self
                     .trait_schemas
                     .iter()
-                    .flat_map(|schema| &schema.slots)
+                    .flat_map(|schema| schema.slots.iter())
                     .any(|key| {
                         key.signature
                             .as_ref()
@@ -510,11 +593,11 @@ impl TypePoolSnapshot {
                     }),
         )?;
         crate::dispatch::Registry {
-            types: &self.types,
-            scopes: &self.scopes,
-            records: &self.trait_impls,
-            tables: &self.vtables,
-            schemas: &self.trait_schemas,
+            types: self.types,
+            scopes: self.scopes,
+            records: self.trait_impls,
+            tables: self.vtables,
+            schemas: self.trait_schemas,
         }
         .validate()
         .map_err(|error| invalid(error.to_string()))?;
@@ -596,7 +679,7 @@ impl TypePoolSnapshot {
     }
 }
 
-fn structural_key(kind: &TypeKind) -> (u8, Vec<u32>) {
+pub(crate) fn structural_key(kind: &TypeKind) -> StructuralKey {
     let indices = |types: &[TypeIndex]| types.iter().map(|ty| ty.as_u32()).collect::<Vec<_>>();
     match kind {
         TypeKind::IterationStepTemplate { item } => (7, vec![item.as_u32()]),

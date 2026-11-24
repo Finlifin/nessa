@@ -105,10 +105,10 @@ impl TypePool {
             errors,
             inner: shape.inner,
         };
-        if let Some(index) = self.structural_types.iter().copied().find(|index| {
-            let info = self.get(*index);
-            info.size == 24 && info.align == 8 && crate::same_structural_shape(&info.kind, &kind)
-        }) {
+        let key = crate::snapshot::structural_key(&kind);
+        if let Some(index) =
+            self.find_structural_matching(&key, |info| info.size == 24 && info.align == 8)
+        {
             return Ok(index);
         }
         let index = self.register(TypeInfo {
@@ -118,6 +118,7 @@ impl TypePool {
             align: 8,
         });
         self.structural_types.push(index);
+        self.record_structural_index(key, index);
         Ok(index)
     }
 }

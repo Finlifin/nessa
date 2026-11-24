@@ -397,6 +397,14 @@ pub(crate) struct WorkerMetaCache {
     pub(crate) validated_funcs: Vec<bool>,
     pub(crate) method_ic:
         runtime::FastHashMap<(FuncId, u32, TypeIndex, StrId), Option<type_pool::MethodSlot>>,
+    pub(crate) trait_proof_ic: runtime::FastHashMap<(TypeIndex, TypeIndex, u32), TaggedValue>,
+    pub(crate) trait_project_ic: runtime::FastHashMap<(u64, TypeIndex), TaggedValue>,
+    pub(crate) trait_assert_ic: runtime::FastHashMap<(u64, TypeIndex, TypeIndex), ()>,
+    pub(crate) trait_concrete_ic: runtime::FastHashMap<u64, TypeIndex>,
+    pub(crate) trait_call_ic:
+        runtime::FastHashMap<(u64, usize), Arc<trait_proofs::CachedTraitCallPlan>>,
+    pub(crate) phys_arg_contracts:
+        runtime::FastHashMap<FuncId, Arc<trait_proofs::CachedPhysicalArgContract>>,
     pub(crate) list_roles: Option<Option<(TypeIndex, TypeIndex)>>,
     pub(crate) map_roles: Option<Option<(TypeIndex, TypeIndex)>>,
     pub(crate) future_by_inner: runtime::FastHashMap<TypeIndex, TypeIndex>,
@@ -774,6 +782,12 @@ impl Vm {
             cache.has_scopes = None;
             cache.validated_funcs.clear();
             cache.method_ic.clear();
+            cache.trait_proof_ic.clear();
+            cache.trait_project_ic.clear();
+            cache.trait_assert_ic.clear();
+            cache.trait_concrete_ic.clear();
+            cache.trait_call_ic.clear();
+            cache.phys_arg_contracts.clear();
             cache.list_roles = None;
             cache.map_roles = None;
             cache.future_by_inner.clear();
@@ -1047,17 +1061,33 @@ impl Vm {
         &mut self,
         src: &TypePool,
     ) -> Result<type_pool::MergedPoolMapping, type_pool::SnapshotError> {
+        let mut mappings = self.merge_type_pools_batch(&[src])?;
+        Ok(mappings.pop().expect("single source produces one mapping"))
+    }
+
+    /// Merge multiple [`TypePool`]s into the VM's live [`TypePool`] in a single batch,
+    /// computing finalized type identities once across the combined graph.
+    pub fn merge_type_pools_batch(
+        &mut self,
+        sources: &[&TypePool],
+    ) -> Result<Vec<type_pool::MergedPoolMapping>, type_pool::SnapshotError> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
         let _operation = self.operation();
         self.worker.type_query_scope = None;
-        let mapping = self.with_exclusive_shared_mut(|shared| {
-            let res = shared.type_pool.write().merge_types_and_scopes(src)?;
+        let mappings = self.with_exclusive_shared_mut(|shared| {
+            let res = shared
+                .type_pool
+                .write()
+                .merge_types_and_scopes_batch(sources)?;
             shared.metadata_epoch.fetch_add(1, Ordering::Release);
             Ok(res)
         });
-        if mapping.is_ok() {
+        if mappings.is_ok() {
             self.invalidate_jit();
         }
-        mapping
+        mappings
     }
 
     /// Incrementally publish method slots, trait implementations, and vtables for newly loaded
@@ -1069,12 +1099,33 @@ impl Vm {
         func_map: &std::collections::HashMap<u32, u32>,
         state: &mut type_pool::MergedDispatchState,
     ) -> Result<bool, type_pool::SnapshotError> {
+        self.install_merged_type_dispatch_with(
+            src,
+            mapping,
+            |fid| func_map.get(&fid).copied(),
+            state,
+        )
+    }
+
+    /// Zero-copy variant of [`Self::install_merged_type_dispatch`] parameterized by a function-ID resolver.
+    pub fn install_merged_type_dispatch_with<F>(
+        &mut self,
+        src: &TypePool,
+        mapping: &type_pool::MergedPoolMapping,
+        resolve_func: F,
+        state: &mut type_pool::MergedDispatchState,
+    ) -> Result<bool, type_pool::SnapshotError>
+    where
+        F: Fn(u32) -> Option<u32>,
+    {
         let _operation = self.operation();
         let changed = self.with_exclusive_shared_mut(|shared| {
-            let changed = shared
-                .type_pool
-                .write()
-                .install_merged_dispatch(src, mapping, func_map, state)?;
+            let changed = shared.type_pool.write().install_merged_dispatch_with(
+                src,
+                mapping,
+                resolve_func,
+                state,
+            )?;
             if changed {
                 let mut reg = shared.trait_registry.write();
                 reg.cache.clear();
@@ -1127,6 +1178,20 @@ impl Vm {
         let _operation = self.execution_operation()?;
         let value = self.materialize_constant(constant)?;
         Ok(self.shared.roots.constants.write().push(value))
+    }
+
+    /// Allocate, initialize and publish a slice of constants under one mutator session,
+    /// rooting each materialized value in `ConstantPool` before any subsequent allocation.
+    pub fn push_constants_batch(&mut self, constants: &[nsbc::Constant]) -> Result<(), VmError> {
+        if constants.is_empty() {
+            return Ok(());
+        }
+        let _operation = self.execution_operation()?;
+        for constant in constants {
+            let val = self.materialize_constant(constant)?;
+            self.shared.roots.constants.write().push(val);
+        }
+        Ok(())
     }
 
     /// Allocate, initialize and write a constant into a reserved [`ConstantPool`] slot `index`.
@@ -1435,6 +1500,17 @@ impl Vm {
             shared.metadata_epoch.fetch_add(1, Ordering::Release);
             id
         })
+    }
+
+    /// Add multiple compiled functions to the VM in a single exclusive batch.
+    pub fn add_functions_batch(&mut self, functions: impl IntoIterator<Item = FunctionCode>) {
+        let _operation = self.operation();
+        self.with_exclusive_shared_mut(|shared| {
+            for code in functions {
+                shared.bytecode.add_function(code);
+            }
+            shared.metadata_epoch.fetch_add(1, Ordering::Release);
+        });
     }
 
     /// Maximum UTF-8 byte length of a managed `String` (`1 GiB`).
@@ -2867,8 +2943,10 @@ impl Vm {
                     return DispatchResult::Error(VmError::TypeError);
                 }
                 let proof = task!().registers.get(proof_register);
-                let args = task!().registers.regs[..count as usize].to_vec();
-                self.dispatch_trait_call(task_id, proof, slot as usize, &args)
+                let mut args_buf = [TaggedValue::UNIT; runtime::GP_REGISTER_COUNT];
+                args_buf[..count as usize]
+                    .copy_from_slice(&task!().registers.regs[..count as usize]);
+                self.dispatch_trait_call(task_id, proof, slot as usize, &args_buf[..count as usize])
             }
             Opcode::CallMethod => {
                 let payload = c_payload(&instr);

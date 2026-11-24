@@ -251,6 +251,7 @@ impl TypePool {
         let mut staged = self.associated_bindings.clone();
         staged.push(binding);
         validate_bindings(&self.types, &self.trait_impls, &staged, false)?;
+        self.mark_mutated();
         self.associated_bindings = staged;
         Ok(())
     }

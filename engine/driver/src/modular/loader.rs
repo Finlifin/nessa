@@ -118,6 +118,12 @@ pub struct ModuleLoader {
     next_wide17: u32,
     wide17_dedup: HashMap<ConstDedupKey, u32>,
     pool_initialized: bool,
+    record_artifact: bool,
+    recorded_constants: Vec<Constant>,
+    recorded_functions: Vec<nsbc::CompiledFunction>,
+    recorded_globals: Vec<GlobalInfo>,
+    recorded_scopes: Vec<MethodCallScope>,
+    recorded_wasm: Vec<WasmModuleDef>,
 }
 
 impl ModuleLoader {
@@ -135,7 +141,33 @@ impl ModuleLoader {
             next_wide17: WIDE17_BASE,
             wide17_dedup: HashMap::new(),
             pool_initialized: false,
+            record_artifact: false,
+            recorded_constants: Vec::new(),
+            recorded_functions: Vec::new(),
+            recorded_globals: Vec::new(),
+            recorded_scopes: Vec::new(),
+            recorded_wasm: Vec::new(),
         }
+    }
+
+    /// Construct a [`ModuleLoader`] that records relocated functions, globals, constants,
+    /// method scopes, and WASM modules so the linked image can be exported via
+    /// [`Self::into_linked_artifact`].
+    pub fn new_recording() -> Self {
+        let mut loader = Self::new();
+        loader.record_artifact = true;
+        loader
+    }
+
+    fn record_constant(&mut self, idx: u32, constant: &Constant) {
+        if !self.record_artifact {
+            return;
+        }
+        let target_len = (idx as usize) + 1;
+        if self.recorded_constants.len() < target_len {
+            self.recorded_constants.resize(target_len, Constant::Int(0));
+        }
+        self.recorded_constants[idx as usize] = constant.clone();
     }
 
     /// Register a precompiled [`ModularArtifact`] without loading any of its modules yet.
@@ -343,6 +375,7 @@ impl ModuleLoader {
         vm.ensure_constant_len((idx + 1) as usize);
         vm.set_constant_at(idx, &constant)
             .map_err(ArtifactLoadError::Runtime)?;
+        self.record_constant(idx, &constant);
         self.narrow12_dedup.insert(key, idx);
         Ok(idx as u16)
     }
@@ -370,6 +403,7 @@ impl ModuleLoader {
         vm.ensure_constant_len((idx + 1) as usize);
         vm.set_constant_at(idx, &constant)
             .map_err(ArtifactLoadError::Runtime)?;
+        self.record_constant(idx, &constant);
         self.narrow14_dedup.insert(key, idx);
         Ok(idx as u16)
     }
@@ -396,6 +430,7 @@ impl ModuleLoader {
         vm.ensure_constant_len((idx + 1) as usize);
         vm.set_constant_at(idx, &constant)
             .map_err(ArtifactLoadError::Runtime)?;
+        self.record_constant(idx, &constant);
         self.wide17_dedup.insert(key, idx);
         Ok(idx)
     }
@@ -482,58 +517,53 @@ impl ModuleLoader {
         reachable_set.insert((root_pidx, root_midx));
         queue.push_back((root_pidx, root_midx));
 
-        // If `std` is registered and `std.prelude` / `std.collections` / `std.traits` exist,
-        // ensure `std`'s core collection/trait roles are merged if any builtin requires them.
-        if let Some(std_pidx) = self.pkg_by_qname.get("org.nessa/std").copied().or_else(|| {
+        let std_pidx_opt = self.pkg_by_qname.get("org.nessa/std").copied().or_else(|| {
             self.packages
                 .iter()
                 .position(|p| p.artifact.exports.is_privileged_std)
-        }) {
-            // Only merge `std`'s TypePool if needed for collection roles; do NOT eagerly load all `std` modules!
-            if self.packages[std_pidx].pool_mapping.is_none() {
-                let mapping = vm
-                    .merge_type_pool(&self.packages[std_pidx].artifact.type_pool)
-                    .map_err(|e| {
-                        ArtifactLoadError::InvalidMetadata(ArtifactError::new(
-                            "TypePool merge (std)",
-                            e.to_string(),
-                        ))
-                    })?;
-                self.packages[std_pidx].pool_mapping = Some(mapping);
-            }
-        }
+        });
 
         loop {
             while let Some((pidx, midx)) = queue.pop_front() {
-                let mdesc = self.packages[pidx].artifact.exports.modules[midx].clone();
-                for &ldep in mdesc
-                    .local_module_deps
-                    .iter()
-                    .chain(&mdesc.local_init_prereqs)
-                {
+                let (local_deps, external_deps) = {
+                    let mdesc = &self.packages[pidx].artifact.exports.modules[midx];
+                    let ldeps: Vec<u32> = mdesc
+                        .local_module_deps
+                        .iter()
+                        .chain(&mdesc.local_init_prereqs)
+                        .copied()
+                        .collect();
+                    let edeps: Vec<u32> = mdesc
+                        .external_module_deps
+                        .iter()
+                        .chain(&mdesc.external_init_prereqs)
+                        .copied()
+                        .collect();
+                    (ldeps, edeps)
+                };
+                for ldep in local_deps {
                     let pair = (pidx, ldep as usize);
                     if reachable_set.insert(pair) {
                         queue.push_back(pair);
                     }
                 }
-                for &edep in mdesc
-                    .external_module_deps
-                    .iter()
-                    .chain(&mdesc.external_init_prereqs)
-                {
-                    let imp_mod = self.packages[pidx].artifact.imports.module_dependencies
+                for edep in external_deps {
+                    let pkg_idx = self.packages[pidx].artifact.imports.module_dependencies
                         [edep as usize]
-                        .clone();
-                    let target_pidx = self.resolve_dep_pkg_idx(pidx, imp_mod.package_index)?;
+                        .package_index;
+                    let target_pidx = self.resolve_dep_pkg_idx(pidx, pkg_idx)?;
+                    let imp_mod_path = &self.packages[pidx].artifact.imports.module_dependencies
+                        [edep as usize]
+                        .module_path;
                     let &target_midx = self.packages[target_pidx]
                         .mod_by_path
-                        .get(&imp_mod.module_path)
+                        .get(imp_mod_path)
                         .ok_or_else(|| {
                             ArtifactLoadError::InvalidMetadata(ArtifactError::new(
                                 "module linker",
                                 format!(
                                     "missing module `{}` in `{}`",
-                                    imp_mod.module_path.join("."),
+                                    imp_mod_path.join("."),
                                     self.packages[target_pidx].artifact.exports.qualified_name
                                 ),
                             ))
@@ -549,15 +579,18 @@ impl ModuleLoader {
                 self.active_methods.extend(ext_refs.active_methods);
 
                 for imp_fidx in ext_refs.imported_functions {
-                    let imp_fn = self.packages[pidx].artifact.imports.functions[imp_fidx].clone();
-                    let target_pidx = self.resolve_dep_pkg_idx(pidx, imp_fn.package_index)?;
+                    let pkg_idx =
+                        self.packages[pidx].artifact.imports.functions[imp_fidx].package_index;
+                    let target_pidx = self.resolve_dep_pkg_idx(pidx, pkg_idx)?;
+                    let selector =
+                        &self.packages[pidx].artifact.imports.functions[imp_fidx].selector;
                     let &sym_idx = self.packages[target_pidx]
                         .sym_by_selector
-                        .get(&imp_fn.selector)
+                        .get(selector)
                         .ok_or_else(|| {
                             ArtifactLoadError::InvalidMetadata(ArtifactError::new(
                                 "module linker",
-                                format!("missing exported function {:?}", imp_fn.selector),
+                                format!("missing exported function {selector:?}"),
                             ))
                         })?;
                     let owner_midx = self.packages[target_pidx].artifact.exports.symbols[sym_idx]
@@ -567,12 +600,16 @@ impl ModuleLoader {
                     }
                 }
                 for imp_gidx in ext_refs.imported_globals {
-                    let imp_glob = self.packages[pidx].artifact.imports.globals[imp_gidx].clone();
-                    let target_pidx = self.resolve_dep_pkg_idx(pidx, imp_glob.package_index)?;
-                    let sel = SymbolLinkSelector::ScopedSymbol {
-                        module_path: imp_glob.module_path.clone(),
-                        owner_type_id: imp_glob.owner_type_id,
-                        name: imp_glob.name.clone(),
+                    let pkg_idx =
+                        self.packages[pidx].artifact.imports.globals[imp_gidx].package_index;
+                    let target_pidx = self.resolve_dep_pkg_idx(pidx, pkg_idx)?;
+                    let sel = {
+                        let imp_glob = &self.packages[pidx].artifact.imports.globals[imp_gidx];
+                        SymbolLinkSelector::ScopedSymbol {
+                            module_path: imp_glob.module_path.clone(),
+                            owner_type_id: imp_glob.owner_type_id,
+                            name: imp_glob.name.clone(),
+                        }
                     };
                     let &sym_idx = self.packages[target_pidx]
                         .sym_by_selector
@@ -593,11 +630,15 @@ impl ModuleLoader {
 
             // Demand-driven dispatch closure: pull in modules owning `MethodSlot`s or `VTable`s
             // whose receiver/implementor type is live AND whose method name or trait is active!
+            let mut active_pkgs = vec![false; self.packages.len()];
+            for &(p, _) in &reachable_set {
+                active_pkgs[p] = true;
+            }
             let mut newly_dispatched = Vec::new();
             for cand_pidx in 0..self.packages.len() {
-                let pkg_active = self.packages[cand_pidx].artifact.exports.is_privileged_std
-                    || self.packages[cand_pidx].pool_mapping.is_some()
-                    || reachable_set.iter().any(|&(p, _)| p == cand_pidx);
+                let pkg_active = active_pkgs[cand_pidx]
+                    || self.packages[cand_pidx].artifact.exports.is_privileged_std
+                    || self.packages[cand_pidx].pool_mapping.is_some();
                 if !pkg_active {
                     continue;
                 }
@@ -671,21 +712,35 @@ impl ModuleLoader {
             .filter(|&(p, m)| self.packages[p].module_states[m] == ModuleLoadState::Unloaded)
             .collect();
 
-        // 2. Merge `TypePool` & append WASM modules for any package touched for the first time.
+        // 2. Batch-merge `TypePool`s & append WASM modules for all packages touched for the first time
+        // (including `std` when registered so core collection/trait roles are available).
         let mut touched_pkgs: BTreeSet<usize> = BTreeSet::new();
+        if let Some(std_pidx) = std_pidx_opt {
+            touched_pkgs.insert(std_pidx);
+        }
         for &(p, _) in &newly_loading {
             touched_pkgs.insert(p);
         }
-        for &pidx in &touched_pkgs {
-            if self.packages[pidx].pool_mapping.is_none() {
-                let mapping = vm
-                    .merge_type_pool(&self.packages[pidx].artifact.type_pool)
-                    .map_err(|e| {
-                        ArtifactLoadError::InvalidMetadata(ArtifactError::new(
-                            "TypePool merge",
-                            e.to_string(),
-                        ))
-                    })?;
+
+        let unmerged_pkgs: Vec<usize> = touched_pkgs
+            .iter()
+            .copied()
+            .filter(|&pidx| self.packages[pidx].pool_mapping.is_none())
+            .collect();
+        if !unmerged_pkgs.is_empty() {
+            let mappings = {
+                let pool_refs: Vec<&TypePool> = unmerged_pkgs
+                    .iter()
+                    .map(|&pidx| &self.packages[pidx].artifact.type_pool)
+                    .collect();
+                vm.merge_type_pools_batch(&pool_refs).map_err(|e| {
+                    ArtifactLoadError::InvalidMetadata(ArtifactError::new(
+                        "TypePool merge",
+                        e.to_string(),
+                    ))
+                })?
+            };
+            for (pidx, mapping) in unmerged_pkgs.into_iter().zip(mappings) {
                 if !self.packages[pidx].artifact.wasm_modules.is_empty() {
                     let remapped_wasm: Vec<WasmModuleDef> = self.packages[pidx]
                         .artifact
@@ -708,11 +763,18 @@ impl ModuleLoader {
                     let wbase = vm
                         .append_wasm_modules(&remapped_wasm)
                         .map_err(ArtifactLoadError::Runtime)?;
+                    if self.record_artifact {
+                        self.recorded_wasm.extend(remapped_wasm);
+                    }
                     self.packages[pidx].wasm_binding_base = wbase;
                 }
                 self.packages[pidx].pool_mapping = Some(mapping);
             }
-            self.verify_collection_roles(vm, pidx)?;
+        }
+        for &pidx in &touched_pkgs {
+            if Some(pidx) != std_pidx_opt || newly_loading.iter().any(|&(p, _)| p == pidx) {
+                self.verify_collection_roles(vm, pidx)?;
+            }
         }
 
         // 3. Pre-allocate VM `GlobalId`s & VM `FuncId`s for all newly loading modules.
@@ -741,6 +803,9 @@ impl ModuleLoader {
                 let gbase = vm
                     .extend_globals(&schema)
                     .map_err(ArtifactLoadError::Runtime)?;
+                if self.record_artifact {
+                    self.recorded_globals.extend_from_slice(&schema);
+                }
                 for (offset, &gid) in owned_globals.iter().enumerate() {
                     self.packages[pidx].local_global_to_vm[gid.0 as usize] =
                         Some(GlobalId(gbase + offset as u32));
@@ -813,22 +878,25 @@ impl ModuleLoader {
             let Some(mapping) = pkg.pool_mapping.as_ref() else {
                 continue;
             };
-            let local_fn_count = pkg.local_fn_to_vm.len();
-            let mut func_map_snapshot: HashMap<u32, u32> = HashMap::new();
-            for (idx, opt_fid) in pkg.local_fn_to_vm.iter().enumerate() {
-                if let Some(fid) = opt_fid {
-                    func_map_snapshot.insert(idx as u32, fid.0);
+            let local_fns = &pkg.local_fn_to_vm;
+            let imported_fns = &pkg.imported_fn_to_vm;
+            let local_fn_count = local_fns.len();
+            let resolve_fid = |fid: u32| -> Option<u32> {
+                let idx = fid as usize;
+                if idx < local_fn_count {
+                    local_fns[idx].map(|f| f.0)
+                } else {
+                    imported_fns
+                        .get(idx - local_fn_count)
+                        .copied()
+                        .flatten()
+                        .map(|f| f.0)
                 }
-            }
-            for (idx, opt_fid) in pkg.imported_fn_to_vm.iter().enumerate() {
-                if let Some(fid) = opt_fid {
-                    func_map_snapshot.insert((local_fn_count + idx) as u32, fid.0);
-                }
-            }
-            vm.install_merged_type_dispatch(
+            };
+            vm.install_merged_type_dispatch_with(
                 &pkg.artifact.type_pool,
                 mapping,
-                &func_map_snapshot,
+                resolve_fid,
                 &mut pkg.dispatch_state,
             )
             .map_err(|e| {
@@ -847,6 +915,23 @@ impl ModuleLoader {
                 .clone();
             for arch_fid in owned_fns {
                 let (fn_code, mut fn_scopes) = self.relocate_function(vm, pidx, arch_fid)?;
+                if self.record_artifact {
+                    let pkg = &self.packages[pidx];
+                    let fidx = pkg.local_fn_by_id[&arch_fid.0];
+                    let src_fn = &pkg.artifact.codegen_output.functions[fidx];
+                    self.recorded_functions.push(nsbc::CompiledFunction {
+                        display_owner: fn_code.display_owner,
+                        func_id: fn_code.func_id,
+                        name: src_fn.name,
+                        instructions: fn_code.instructions.clone(),
+                        register_count: fn_code.register_count,
+                        param_count: fn_code.param_count,
+                        is_closure: fn_code.is_closure,
+                        function_type: fn_code.function_type,
+                        abi: fn_code.abi.clone(),
+                        safepoint_pcs: src_fn.safepoint_pcs.clone(),
+                    });
+                }
                 let installed_id = vm.add_function(fn_code);
                 debug_assert_eq!(
                     Some(installed_id),
@@ -857,6 +942,9 @@ impl ModuleLoader {
             self.packages[pidx].module_states[midx] = ModuleLoadState::LoadedUninitialized;
         }
         if batch_start_fid < next_vm_fid {
+            if self.record_artifact {
+                self.recorded_scopes.extend_from_slice(&all_new_scopes);
+            }
             vm.append_method_call_scopes(all_new_scopes, batch_start_fid..next_vm_fid)
                 .map_err(ArtifactLoadError::Runtime)?;
         }
@@ -970,6 +1058,20 @@ impl ModuleLoader {
         }
 
         let entry_fid = FuncId(vm.function_count() as u32);
+        if self.record_artifact {
+            self.recorded_functions.push(nsbc::CompiledFunction {
+                display_owner: None,
+                func_id: entry_fid,
+                name: str_interner::intern("__modular_boot_entry"),
+                instructions: instrs.clone(),
+                register_count: 1,
+                param_count: 0,
+                is_closure: false,
+                function_type: TypeIndex::INVALID,
+                abi: FunctionAbi::value_only(0),
+                safepoint_pcs: Vec::new(),
+            });
+        }
         vm.add_function(FunctionCode {
             display_owner: None,
             abi: FunctionAbi::value_only(0),
@@ -982,6 +1084,60 @@ impl ModuleLoader {
         });
         self.mark_modules_initialized(&prepared.pending_modules);
         Ok(Some(entry_fid))
+    }
+
+    /// Export the linked bytecode, globals, constants, method call scopes, WASM modules, and
+    /// merged [`TypePool`] recorded by a [`Self::new_recording`] loader as a standalone
+    /// [`nsbc::CompiledArtifact`].
+    pub fn into_linked_artifact(
+        self,
+        vm: &Vm,
+        entry: Option<FuncId>,
+    ) -> Result<nsbc::CompiledArtifact, ArtifactLoadError> {
+        let codegen_output = nsbc::CodegenOutput {
+            functions: self.recorded_functions,
+            constants: self.recorded_constants,
+            globals: self.recorded_globals,
+            method_call_scopes: self.recorded_scopes,
+        };
+        let referenced = nsbc::builtin_references(&codegen_output)
+            .map_err(ArtifactLoadError::InvalidMetadata)?;
+        let mut builtin_map: std::collections::BTreeMap<runtime::BuiltinFnId, String> =
+            std::collections::BTreeMap::new();
+        for pkg in &self.packages {
+            for b in &pkg.artifact.builtins {
+                if referenced.contains(&b.id) {
+                    builtin_map.entry(b.id).or_insert_with(|| b.name.clone());
+                }
+            }
+        }
+        for &id in &referenced {
+            if !builtin_map.contains_key(&id)
+                && let Some(meta) = runtime::lookup_builtin_fn_meta(id)
+            {
+                builtin_map.insert(id, meta.name.to_owned());
+            }
+        }
+        let builtins: Vec<nsbc::BuiltinImport> = builtin_map
+            .into_iter()
+            .map(|(id, name)| nsbc::BuiltinImport { id, name })
+            .collect();
+        let type_pool = TypePool::restore(vm.type_pool().snapshot()).map_err(|e| {
+            ArtifactLoadError::InvalidMetadata(ArtifactError::new(
+                "linked TypePool export",
+                e.to_string(),
+            ))
+        })?;
+        let artifact = nsbc::CompiledArtifact {
+            codegen_output,
+            type_pool,
+            entry,
+            builtin_abi_version: runtime::BUILTIN_ABI_VERSION,
+            builtins,
+            wasm_modules: self.recorded_wasm,
+        };
+        nsbc::validate_artifact(&artifact).map_err(ArtifactLoadError::InvalidMetadata)?;
+        Ok(artifact)
     }
 
     fn verify_collection_roles(&self, vm: &Vm, pidx: usize) -> Result<(), ArtifactLoadError> {

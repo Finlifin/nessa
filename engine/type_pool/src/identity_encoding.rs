@@ -78,11 +78,12 @@ pub(crate) fn compute(
     input: &TypeIdentityInput,
 ) -> Result<Vec<TypeId>, TypeIdentityError> {
     let anchors = anchors(pool, input)?;
-    let structural = pool
-        .structural_types
-        .iter()
-        .copied()
-        .collect::<HashSet<_>>();
+    let mut is_structural = vec![false; pool.len()];
+    for &ty in &pool.structural_types {
+        if let Some(slot) = is_structural.get_mut(ty.as_u32() as usize) {
+            *slot = true;
+        }
+    }
     let mut terms = vec![None; pool.len()];
     for (index, info) in pool.types.iter().enumerate() {
         let ty = TypeIndex::from_raw(index as u32);
@@ -123,7 +124,7 @@ pub(crate) fn compute(
                 continue;
             }
             if ready {
-                let term = structural_term(pool, ty, &terms, structural.contains(&ty))?;
+                let term = structural_term(pool, ty, &terms, is_structural[position])?;
                 term_bytes = term_bytes
                     .checked_add(term.bytes.len())
                     .ok_or_else(|| fail("identity memo size overflow"))?;
@@ -160,6 +161,55 @@ pub(crate) fn compute(
         }
         records.insert(ty, record);
     }
+    // Precompute transitive nominal closure for each nominal anchor once.
+    let mut anchor_closures: std::collections::HashMap<TypeIndex, Vec<TypeIndex>> =
+        std::collections::HashMap::with_capacity(anchors.len());
+    for &root_nom in anchors.keys() {
+        let mut reachable = BTreeSet::new();
+        let mut pending = vec![root_nom];
+        while let Some(nominal) = pending.pop() {
+            if reachable.insert(nominal) {
+                pending.extend(
+                    &records
+                        .get(&nominal)
+                        .ok_or_else(|| fail("missing nominal identity record"))?
+                        .nominal,
+                );
+            }
+            if reachable.len() > MAX_IDENTITY_ITEMS {
+                return Err(fail("reachable identity graph item limit exceeded"));
+            }
+        }
+        anchor_closures.insert(root_nom, reachable.into_iter().collect());
+    }
+
+    let serialize_reachable =
+        |reachable_slice: &[TypeIndex]| -> Result<Vec<u8>, TypeIdentityError> {
+            let mut sorted = Vec::with_capacity(reachable_slice.len());
+            for &ty in reachable_slice {
+                sorted.push((
+                    anchors
+                        .get(&ty)
+                        .ok_or_else(|| fail("missing nominal identity anchor"))?,
+                    records
+                        .get(&ty)
+                        .ok_or_else(|| fail("missing nominal identity layout"))?,
+                ));
+            }
+            sorted.sort_by(|left, right| left.0.cmp(right.0));
+            let mut tail = Vec::new();
+            count(sorted.len(), &mut tail)?;
+            for (anchor, record) in sorted {
+                blob(anchor, &mut tail)?;
+                blob(&record.bytes, &mut tail)?;
+            }
+            Ok(tail)
+        };
+
+    let empty_tail = serialize_reachable(&[])?;
+    let mut tail_memo: std::collections::HashMap<Vec<TypeIndex>, Vec<u8>> =
+        std::collections::HashMap::new();
+
     let symbolic = crate::associated_defaults::symbolic_types(&pool.types);
     let mut ids = vec![TypeId::ZERO; pool.len()];
     let mut total_hashed = 0usize;
@@ -176,50 +226,64 @@ pub(crate) fn compute(
             continue;
         }
         let term = get(&terms, ty)?;
-        let mut reachable = BTreeSet::new();
-        let mut pending = term.nominal.iter().copied().collect::<Vec<_>>();
-        while let Some(nominal) = pending.pop() {
-            if reachable.insert(nominal) {
-                pending.extend(
-                    &records
-                        .get(&nominal)
-                        .ok_or_else(|| fail("missing nominal identity record"))?
-                        .nominal,
-                );
-            }
-            if reachable.len() > MAX_IDENTITY_ITEMS {
-                return Err(fail("reachable identity graph item limit exceeded"));
-            }
+        if term.bytes.len() > MAX_IDENTITY_BYTES.saturating_sub(28) {
+            return Err(fail("type identity byte budget exceeded"));
         }
-        let mut sorted = reachable
-            .iter()
-            .map(|ty| {
-                Ok((
-                    anchors
-                        .get(ty)
-                        .ok_or_else(|| fail("missing nominal identity anchor"))?,
-                    records
-                        .get(ty)
-                        .ok_or_else(|| fail("missing nominal identity layout"))?,
-                ))
-            })
-            .collect::<Result<Vec<_>, TypeIdentityError>>()?;
-        sorted.sort_by(|left, right| left.0.cmp(right.0));
-        let mut bytes = b"nessa.type.identity\0".to_vec();
-        bytes.extend_from_slice(&1u32.to_be_bytes());
-        blob(&term.bytes, &mut bytes)?;
-        count(sorted.len(), &mut bytes)?;
-        for (anchor, record) in sorted {
-            blob(anchor, &mut bytes)?;
-            blob(&record.bytes, &mut bytes)?;
+        let term_len_u32 =
+            u32::try_from(term.bytes.len()).map_err(|_| fail("identity count overflow"))?;
+
+        let tail_slice: &[u8] = if term.nominal.is_empty() {
+            &empty_tail
+        } else {
+            let reachable_key: Vec<TypeIndex> = if term.nominal.len() == 1 {
+                let single = *term.nominal.iter().next().unwrap();
+                anchor_closures
+                    .get(&single)
+                    .ok_or_else(|| fail("missing nominal identity record"))?
+                    .clone()
+            } else {
+                let mut merged = BTreeSet::new();
+                for &nom in &term.nominal {
+                    let cl = anchor_closures
+                        .get(&nom)
+                        .ok_or_else(|| fail("missing nominal identity record"))?;
+                    merged.extend(cl.iter().copied());
+                    if merged.len() > MAX_IDENTITY_ITEMS {
+                        return Err(fail("reachable identity graph item limit exceeded"));
+                    }
+                }
+                merged.into_iter().collect()
+            };
+            if !tail_memo.contains_key(&reachable_key) {
+                let serialized = serialize_reachable(&reachable_key)?;
+                tail_memo.insert(reachable_key.clone(), serialized);
+            }
+            tail_memo.get(&reachable_key).unwrap().as_slice()
+        };
+
+        // Prefix: "nessa.type.identity\0" (20) + 1u32 (4) + len(term.bytes) (4) + term.bytes
+        let prefix_len = 28usize
+            .checked_add(term.bytes.len())
+            .ok_or_else(|| fail("identity work budget overflow"))?;
+        let msg_len = prefix_len
+            .checked_add(tail_slice.len())
+            .ok_or_else(|| fail("identity work budget overflow"))?;
+        if msg_len > MAX_IDENTITY_BYTES {
+            return Err(fail("type identity byte budget exceeded"));
         }
         total_hashed = total_hashed
-            .checked_add(bytes.len())
+            .checked_add(msg_len)
             .ok_or_else(|| fail("identity work budget overflow"))?;
         if total_hashed > 512 * 1024 * 1024 {
             return Err(fail("type identity aggregate hash work exceeds 512 MiB"));
         }
-        let digest = Sha256::digest(bytes);
+        let mut hasher = Sha256::new();
+        hasher.update(b"nessa.type.identity\0");
+        hasher.update(1u32.to_be_bytes());
+        hasher.update(term_len_u32.to_be_bytes());
+        hasher.update(&term.bytes);
+        hasher.update(tail_slice);
+        let digest = hasher.finalize();
         let hi = u64::from_be_bytes(
             digest[..8]
                 .try_into()

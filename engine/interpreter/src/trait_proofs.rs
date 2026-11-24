@@ -20,6 +20,41 @@ pub(crate) struct FrozenTraitProof {
     pub descriptors: Vec<TraitMethodDescriptor>,
 }
 
+pub(crate) enum TraitCallArgStep {
+    PlainValue,
+    DirectSelf {
+        parameter_view: TypeIndex,
+        carried_view: Option<TypeIndex>,
+    },
+    TraitParam {
+        parameter_view: TypeIndex,
+    },
+}
+
+pub(crate) struct CachedTraitCallPlan {
+    pub function: FuncId,
+    pub proof_concrete: TypeIndex,
+    pub proof_view: TypeIndex,
+    pub receiver_carried_proof: Option<(TaggedValue, TypeIndex)>,
+    pub steps: Vec<TraitCallArgStep>,
+    pub expected_physical_len: usize,
+}
+
+pub(crate) enum PhysicalParamCheck {
+    Trait {
+        view: TypeIndex,
+    },
+    TraitSelf {
+        view: TypeIndex,
+        concrete: TypeIndex,
+    },
+}
+
+pub(crate) struct CachedPhysicalArgContract {
+    pub expected_len: usize,
+    pub checks: Vec<(usize, PhysicalParamCheck)>,
+}
+
 impl Vm {
     fn checked_trait_view(&self, view: TypeIndex) -> Result<TypeIndex, VmError> {
         let tp = self.type_pool_read();
@@ -75,13 +110,35 @@ impl Vm {
             .ok_or(VmError::InvalidTraitProof)
     }
 
+    #[inline]
+    fn proof_concrete_fast(&self, value: TaggedValue) -> Result<TypeIndex, VmError> {
+        let raw = value.raw();
+        if let Some(&concrete) = self.sync_meta_cache().trait_concrete_ic.get(&raw) {
+            return Ok(concrete);
+        }
+        let concrete = self.proof(value)?.concrete;
+        self.sync_meta_cache()
+            .trait_concrete_ic
+            .insert(raw, concrete);
+        Ok(concrete)
+    }
+
     pub(super) fn acquire_trait_proof(
         &mut self,
         data: TaggedValue,
         view: TypeIndex,
     ) -> Result<TaggedValue, VmError> {
-        let view = self.checked_trait_view(view)?;
+        let raw_view = view;
         let concrete = self.reflected_type(data)?;
+        if let Some(scope) = self.worker.type_query_scope
+            && let Some(&cached) = self
+                .sync_meta_cache()
+                .trait_proof_ic
+                .get(&(concrete, raw_view, scope))
+        {
+            return Ok(cached);
+        }
+        let view = self.checked_trait_view(raw_view)?;
         let scope = self
             .worker
             .type_query_scope
@@ -142,12 +199,16 @@ impl Vm {
                 )
                 .map_err(|_| VmError::UnsupportedFunctionAbi)?;
         }
-        self.save_proof(FrozenTraitProof {
+        let saved = self.save_proof(FrozenTraitProof {
             root_table: index,
             concrete,
             view,
             descriptors,
-        })
+        })?;
+        self.sync_meta_cache()
+            .trait_proof_ic
+            .insert((concrete, raw_view, scope), saved);
+        Ok(saved)
     }
 
     pub(super) fn project_trait_proof(
@@ -155,9 +216,16 @@ impl Vm {
         value: TaggedValue,
         view: TypeIndex,
     ) -> Result<TaggedValue, VmError> {
-        let view = self.checked_trait_view(view)?;
+        let raw_key = (value.raw(), view);
+        if let Some(&cached) = self.sync_meta_cache().trait_project_ic.get(&raw_key) {
+            return Ok(cached);
+        }
+        let canon_view = self.checked_trait_view(view)?;
         let original = self.proof(value)?;
-        if original.view == view {
+        if original.view == canon_view {
+            self.sync_meta_cache()
+                .trait_project_ic
+                .insert(raw_key, value);
             return Ok(value);
         }
         let mut pending = vec![(original.view, 0usize)];
@@ -170,7 +238,7 @@ impl Vm {
             if !visited.insert(current) {
                 continue;
             }
-            if current == view {
+            if current == canon_view {
                 ancestor = true;
                 break;
             }
@@ -192,7 +260,7 @@ impl Vm {
         let descriptors = {
             let tp = self.type_pool_read();
             let schema = tp
-                .trait_schema(view)
+                .trait_schema(canon_view)
                 .ok_or(VmError::UnsupportedFunctionAbi)?;
             let mut descriptors = Vec::with_capacity(schema.slots.len());
             for key in &schema.slots {
@@ -215,26 +283,43 @@ impl Vm {
             }
             descriptors
         };
-        self.save_proof(FrozenTraitProof {
+        let saved = self.save_proof(FrozenTraitProof {
             root_table: original.root_table,
             concrete: original.concrete,
-            view,
+            view: canon_view,
             descriptors,
-        })
+        })?;
+        self.sync_meta_cache()
+            .trait_project_ic
+            .insert(raw_key, saved);
+        Ok(saved)
     }
 
+    #[inline]
     pub(super) fn assert_trait_pair(
         &self,
         proof: TaggedValue,
         data: TaggedValue,
         view: TypeIndex,
     ) -> Result<(), VmError> {
-        let proof = self.proof(proof)?;
-        if proof.view != self.checked_trait_view(view)?
-            || self.reflected_type(data)? != proof.concrete
+        let concrete = self.reflected_type(data)?;
+        let cache_key = (proof.raw(), concrete, view);
+        if self
+            .sync_meta_cache()
+            .trait_assert_ic
+            .contains_key(&cache_key)
         {
+            return Ok(());
+        }
+        let proof_arc = self.proof(proof)?;
+        if proof_arc.view != self.checked_trait_view(view)? || concrete != proof_arc.concrete {
             return Err(VmError::InvalidTraitProof);
         }
+        let mut cache = self.sync_meta_cache();
+        cache.trait_assert_ic.insert(cache_key, ());
+        cache
+            .trait_concrete_ic
+            .insert(proof.raw(), proof_arc.concrete);
         Ok(())
     }
 
@@ -261,52 +346,96 @@ impl Vm {
         id: FuncId,
         values: &[TaggedValue],
     ) -> Result<(), VmError> {
-        let code = self.checked_function(id)?;
-        let abi = &code.abi;
-        let expected = abi.physical_parameter_count() - abi.capture_count();
-        if values.len() != expected {
+        let cached = self.sync_meta_cache().phys_arg_contracts.get(&id).cloned();
+        let contract = match cached {
+            Some(arc) => arc,
+            None => {
+                let code = self.checked_function(id)?;
+                let abi = &code.abi;
+                let expected = abi.physical_parameter_count() - abi.capture_count();
+                if abi.parameters.iter().all(|p| *p == ParameterAbi::Value) {
+                    let built = Arc::new(CachedPhysicalArgContract {
+                        expected_len: expected,
+                        checks: Vec::new(),
+                    });
+                    self.sync_meta_cache()
+                        .phys_arg_contracts
+                        .insert(id, Arc::clone(&built));
+                    built
+                } else {
+                    if values.len() != expected {
+                        return Err(VmError::ArityError {
+                            expected: expected as u8,
+                            got: u8::try_from(values.len()).unwrap_or(u8::MAX),
+                        });
+                    }
+                    // Synthesized handler entries can carry an ABI without a source
+                    // function signature. Only a real descriptor supplies ordinary
+                    // parameter contracts; trait proof checks remain mandatory.
+                    let tp = self.type_pool_read();
+                    let params: Option<&[TypeIndex]> = if code.function_type == TypeIndex::INVALID {
+                        None
+                    } else {
+                        let declaration = tp
+                            .canonical_type(code.function_type)
+                            .ok_or(VmError::TypeError)?;
+                        let TypeKind::Function { params, .. } = &tp.get(declaration).kind else {
+                            return Err(VmError::TypeError);
+                        };
+                        Some(params.as_slice())
+                    };
+                    let mut checks = Vec::new();
+                    let mut offset = 0;
+                    for (index, parameter) in abi.parameters.iter().enumerate() {
+                        match parameter {
+                            ParameterAbi::Value => offset += 1,
+                            ParameterAbi::Trait { view } => {
+                                checks.push((offset, PhysicalParamCheck::Trait { view: *view }));
+                                offset += 2;
+                            }
+                            ParameterAbi::TraitSelf { view } => {
+                                let params = params.ok_or(VmError::TypeError)?;
+                                let pty = *params.get(index).ok_or(VmError::TypeError)?;
+                                let concrete = tp.canonical_type(pty).ok_or(VmError::TypeError)?;
+                                checks.push((
+                                    offset,
+                                    PhysicalParamCheck::TraitSelf {
+                                        view: *view,
+                                        concrete,
+                                    },
+                                ));
+                                offset += 2;
+                            }
+                        }
+                    }
+                    drop(tp);
+                    let built = Arc::new(CachedPhysicalArgContract {
+                        expected_len: expected,
+                        checks,
+                    });
+                    self.sync_meta_cache()
+                        .phys_arg_contracts
+                        .insert(id, Arc::clone(&built));
+                    built
+                }
+            }
+        };
+        if values.len() != contract.expected_len {
             return Err(VmError::ArityError {
-                expected: expected as u8,
+                expected: contract.expected_len as u8,
                 got: u8::try_from(values.len()).unwrap_or(u8::MAX),
             });
         }
-        if abi.parameters.iter().all(|p| *p == ParameterAbi::Value) {
-            return Ok(());
-        }
-        // Synthesized handler entries can carry an ABI without a source
-        // function signature. Only a real descriptor supplies ordinary
-        // parameter contracts; trait proof checks remain mandatory.
-        let params: Option<Vec<TypeIndex>> = if code.function_type == TypeIndex::INVALID {
-            None
-        } else {
-            let tp = self.type_pool_read();
-            let declaration = tp
-                .canonical_type(code.function_type)
-                .ok_or(VmError::TypeError)?;
-            let TypeKind::Function { params, .. } = &tp.get(declaration).kind else {
-                return Err(VmError::TypeError);
-            };
-            Some(params.clone())
-        };
-        let mut offset = 0;
-        for (index, parameter) in abi.parameters.iter().enumerate() {
-            match parameter {
-                ParameterAbi::Value => offset += 1,
-                ParameterAbi::Trait { view } => {
-                    self.assert_trait_pair(values[offset], values[offset + 1], *view)?;
-                    offset += 2;
+        for &(offset, ref check) in &contract.checks {
+            match *check {
+                PhysicalParamCheck::Trait { view } => {
+                    self.assert_trait_pair(values[offset], values[offset + 1], view)?;
                 }
-                ParameterAbi::TraitSelf { view } => {
-                    self.assert_trait_pair(values[offset], values[offset + 1], *view)?;
-                    let params = params.as_ref().ok_or(VmError::TypeError)?;
-                    let concrete = self
-                        .type_pool_read()
-                        .canonical_type(params[index])
-                        .ok_or(VmError::TypeError)?;
-                    if self.proof(values[offset])?.concrete != concrete {
+                PhysicalParamCheck::TraitSelf { view, concrete } => {
+                    self.assert_trait_pair(values[offset], values[offset + 1], view)?;
+                    if self.proof_concrete_fast(values[offset])? != concrete {
                         return Err(VmError::InvalidTraitProof);
                     }
-                    offset += 2;
                 }
             }
         }
@@ -435,27 +564,25 @@ impl Vm {
         slot: usize,
         physical: &[TaggedValue],
     ) -> DispatchResult {
-        match self.prepare_trait_call(proof_value, slot, physical) {
-            Ok((function, arguments)) => {
-                self.invoke_closure_physical(task, function, None, &arguments)
+        let mut out_args = [TaggedValue::UNIT; runtime::GP_REGISTER_COUNT];
+        match self.prepare_trait_call(proof_value, slot, physical, &mut out_args) {
+            Ok((function, out_len)) => {
+                self.invoke_closure_physical(task, function, None, &out_args[..out_len])
             }
             Err(error) => DispatchResult::Error(error),
         }
     }
 
-    fn prepare_trait_call(
+    fn build_trait_call_plan(
         &mut self,
         proof_value: TaggedValue,
         slot: usize,
-        physical: &[TaggedValue],
-    ) -> Result<(FuncId, Vec<TaggedValue>), VmError> {
+    ) -> Result<Arc<CachedTraitCallPlan>, VmError> {
         let proof = self.proof(proof_value)?;
         let descriptor = proof
             .descriptors
             .get(slot)
             .ok_or(VmError::InvalidTraitProof)?;
-        let receiver = *physical.first().ok_or(VmError::TypeError)?;
-        self.assert_trait_pair(proof_value, receiver, proof.view)?;
         let key = TraitMethodKey {
             trait_owner: descriptor.trait_owner,
             name: descriptor.name,
@@ -469,7 +596,8 @@ impl Vm {
             return Err(VmError::UnsupportedFunctionAbi);
         }
         let params = {
-            let mut tp = self.type_pool_write();
+            let mut tp = self.shared.type_pool.write();
+            let prev_len = tp.len();
             let interface = tp
                 .instantiate_trait_method_signature_in_impl(
                     &key,
@@ -478,36 +606,48 @@ impl Vm {
                     descriptor.implementation_scope,
                 )
                 .map_err(|_| VmError::TypeError)?;
+            let changed = tp.len() != prev_len;
             let TypeKind::Function { params, .. } = tp.get(interface).kind.clone() else {
+                drop(tp);
+                if changed {
+                    self.bump_metadata_epoch();
+                }
                 return Err(VmError::TypeError);
             };
+            drop(tp);
+            if changed {
+                self.bump_metadata_epoch();
+            }
             params
         };
         let function = FuncId(descriptor.func_id);
-        let target = self.checked_function(function)?;
-        let abi = target.abi.clone();
-        if abi.capture_count() != 0 || abi.parameters.len() != params.len() {
-            return Err(VmError::UnsupportedFunctionAbi);
-        }
-        self.type_pool_read()
-            .check_trait_method_signature_in_impl(
-                &key,
-                proof.concrete,
-                target.function_type,
-                descriptor.implementation_trait,
-                descriptor.implementation_scope,
-            )
-            .map_err(|_| VmError::UnsupportedFunctionAbi)?;
-        let mut arguments = match abi.parameters.first() {
-            Some(ParameterAbi::Value) => vec![receiver],
+        let abi = {
+            let target = self.checked_function(function)?;
+            let abi = target.abi.clone();
+            if abi.capture_count() != 0 || abi.parameters.len() != params.len() {
+                return Err(VmError::UnsupportedFunctionAbi);
+            }
+            self.type_pool_read()
+                .check_trait_method_signature_in_impl(
+                    &key,
+                    proof.concrete,
+                    target.function_type,
+                    descriptor.implementation_trait,
+                    descriptor.implementation_scope,
+                )
+                .map_err(|_| VmError::UnsupportedFunctionAbi)?;
+            abi
+        };
+        let receiver_carried_proof = match abi.parameters.first() {
+            Some(ParameterAbi::Value) => None,
             Some(ParameterAbi::TraitSelf { view }) => {
                 let receiver_proof = self.project_trait_proof(proof_value, *view)?;
-                self.assert_trait_pair(receiver_proof, receiver, *view)?;
-                vec![receiver_proof, receiver]
+                Some((receiver_proof, *view))
             }
             _ => return Err(VmError::UnsupportedFunctionAbi),
         };
-        let mut offset = 1;
+        let mut steps = Vec::with_capacity(params.len().saturating_sub(1));
+        let mut expected_physical_len = 1usize;
         for (index, &parameter) in params.iter().enumerate().skip(1) {
             let (parameter, is_trait_param) = {
                 let tp = self.type_pool_read();
@@ -522,23 +662,16 @@ impl Vm {
                 .contains(&vec![type_pool::TraitTypeStep::Parameter(index as u32)]);
             if direct_self || is_trait_param {
                 let parameter_view = if direct_self { proof.view } else { parameter };
-                let incoming = *physical.get(offset).ok_or(VmError::TypeError)?;
-                let data = *physical.get(offset + 1).ok_or(VmError::TypeError)?;
-                let projected = self.project_trait_proof(incoming, parameter_view)?;
-                self.assert_trait_pair(projected, data, parameter_view)?;
                 if direct_self {
-                    if self.proof(incoming)?.concrete != proof.concrete {
-                        return Err(VmError::InvalidTraitProof);
-                    }
-                    match abi.parameters[index] {
-                        ParameterAbi::Value => {}
-                        ParameterAbi::TraitSelf { view } => {
-                            let carried = self.project_trait_proof(incoming, view)?;
-                            self.assert_trait_pair(carried, data, view)?;
-                            arguments.push(carried);
-                        }
+                    let carried_view = match abi.parameters[index] {
+                        ParameterAbi::Value => None,
+                        ParameterAbi::TraitSelf { view } => Some(view),
                         _ => return Err(VmError::UnsupportedFunctionAbi),
-                    }
+                    };
+                    steps.push(TraitCallArgStep::DirectSelf {
+                        parameter_view,
+                        carried_view,
+                    });
                 } else {
                     if !matches!(
                         abi.parameters[index],
@@ -547,22 +680,117 @@ impl Vm {
                     ) {
                         return Err(VmError::UnsupportedFunctionAbi);
                     }
-                    arguments.push(projected);
+                    steps.push(TraitCallArgStep::TraitParam { parameter_view });
                 }
-                arguments.push(data);
-                offset += 2;
+                expected_physical_len += 2;
             } else {
                 if abi.parameters[index] != ParameterAbi::Value {
                     return Err(VmError::UnsupportedFunctionAbi);
                 }
-                arguments.push(*physical.get(offset).ok_or(VmError::TypeError)?);
-                offset += 1;
+                steps.push(TraitCallArgStep::PlainValue);
+                expected_physical_len += 1;
             }
         }
-        if offset != physical.len() {
+        Ok(Arc::new(CachedTraitCallPlan {
+            function,
+            proof_concrete: proof.concrete,
+            proof_view: proof.view,
+            receiver_carried_proof,
+            steps,
+            expected_physical_len,
+        }))
+    }
+
+    fn prepare_trait_call(
+        &mut self,
+        proof_value: TaggedValue,
+        slot: usize,
+        physical: &[TaggedValue],
+        out_args: &mut [TaggedValue; runtime::GP_REGISTER_COUNT],
+    ) -> Result<(FuncId, usize), VmError> {
+        let proof_raw = proof_value.raw();
+        let cached_plan = self
+            .sync_meta_cache()
+            .trait_call_ic
+            .get(&(proof_raw, slot))
+            .cloned();
+        let plan = match cached_plan {
+            Some(arc) => arc,
+            None => {
+                // Validate proof & receiver presence in original order before caching plan.
+                let proof = self.proof(proof_value)?;
+                if slot >= proof.descriptors.len() {
+                    return Err(VmError::InvalidTraitProof);
+                }
+                let receiver = *physical.first().ok_or(VmError::TypeError)?;
+                self.assert_trait_pair(proof_value, receiver, proof.view)?;
+                let built = self.build_trait_call_plan(proof_value, slot)?;
+                self.sync_meta_cache()
+                    .trait_call_ic
+                    .insert((proof_raw, slot), Arc::clone(&built));
+                built
+            }
+        };
+
+        let receiver = *physical.first().ok_or(VmError::TypeError)?;
+        self.assert_trait_pair(proof_value, receiver, plan.proof_view)?;
+
+        let mut out_len = 0usize;
+        let mut push_arg = |val: TaggedValue| -> Result<(), VmError> {
+            let slot_ref = out_args.get_mut(out_len).ok_or(VmError::TypeError)?;
+            *slot_ref = val;
+            out_len += 1;
+            Ok(())
+        };
+
+        if let Some((receiver_proof, recv_view)) = plan.receiver_carried_proof {
+            self.assert_trait_pair(receiver_proof, receiver, recv_view)?;
+            push_arg(receiver_proof)?;
+        }
+        push_arg(receiver)?;
+
+        let mut offset = 1usize;
+        for step in &plan.steps {
+            match *step {
+                TraitCallArgStep::PlainValue => {
+                    let val = *physical.get(offset).ok_or(VmError::TypeError)?;
+                    push_arg(val)?;
+                    offset += 1;
+                }
+                TraitCallArgStep::DirectSelf {
+                    parameter_view,
+                    carried_view,
+                } => {
+                    let incoming = *physical.get(offset).ok_or(VmError::TypeError)?;
+                    let data = *physical.get(offset + 1).ok_or(VmError::TypeError)?;
+                    let projected = self.project_trait_proof(incoming, parameter_view)?;
+                    self.assert_trait_pair(projected, data, parameter_view)?;
+                    if self.proof_concrete_fast(incoming)? != plan.proof_concrete {
+                        return Err(VmError::InvalidTraitProof);
+                    }
+                    if let Some(view) = carried_view {
+                        let carried = self.project_trait_proof(incoming, view)?;
+                        self.assert_trait_pair(carried, data, view)?;
+                        push_arg(carried)?;
+                    }
+                    push_arg(data)?;
+                    offset += 2;
+                }
+                TraitCallArgStep::TraitParam { parameter_view } => {
+                    let incoming = *physical.get(offset).ok_or(VmError::TypeError)?;
+                    let data = *physical.get(offset + 1).ok_or(VmError::TypeError)?;
+                    let projected = self.project_trait_proof(incoming, parameter_view)?;
+                    self.assert_trait_pair(projected, data, parameter_view)?;
+                    push_arg(projected)?;
+                    push_arg(data)?;
+                    offset += 2;
+                }
+            }
+        }
+        if offset != physical.len() || offset != plan.expected_physical_len {
             return Err(VmError::TypeError);
         }
-        Ok((function, arguments))
+        Ok((plan.function, out_len))
     }
 }
 
@@ -807,9 +1035,12 @@ mod tests {
         let data = TaggedValue::from_i64(42);
         let proof = vm.acquire_trait_proof(data, view).unwrap();
         vm.assert_trait_pair(proof, data, view).unwrap();
-        let (function, arguments) = vm.prepare_trait_call(proof, 0, &[data]).unwrap();
+        let mut out_args = [TaggedValue::UNIT; runtime::GP_REGISTER_COUNT];
+        let (function, arg_len) = vm
+            .prepare_trait_call(proof, 0, &[data], &mut out_args)
+            .unwrap();
         assert_eq!(function, FuncId(1));
-        assert_eq!(arguments, [data]);
+        assert_eq!(&out_args[..arg_len], &[data]);
         assert_eq!(vm.project_trait_proof(proof, view).unwrap(), proof);
         let signature = vm.type_pool_write().intern_structural(TypeKind::Function {
             params: vec![view],
@@ -912,12 +1143,17 @@ mod tests {
         let receiver = TaggedValue::from_i64(40);
         let item = TaggedValue::from_i64(2);
         let proof = vm.acquire_trait_proof(receiver, view).unwrap();
-        let (function, arguments) = vm.prepare_trait_call(proof, 0, &[receiver, item]).unwrap();
+        let mut out_args = [TaggedValue::UNIT; runtime::GP_REGISTER_COUNT];
+        let (function, arg_len) = vm
+            .prepare_trait_call(proof, 0, &[receiver, item], &mut out_args)
+            .unwrap();
+        let arguments = &out_args[..arg_len];
         assert_eq!(function, FuncId(2));
-        assert_eq!(arguments, [proof, receiver, item]);
-        vm.check_physical_arguments(function, &arguments).unwrap();
+        assert_eq!(arguments, &[proof, receiver, item]);
+        vm.check_physical_arguments(function, arguments).unwrap();
+        let mut bad_args = [TaggedValue::UNIT; runtime::GP_REGISTER_COUNT];
         assert!(matches!(
-            vm.prepare_trait_call(proof, 0, &[receiver, proof, item]),
+            vm.prepare_trait_call(proof, 0, &[receiver, proof, item], &mut bad_args),
             Err(VmError::TypeError)
         ));
 
@@ -1050,7 +1286,11 @@ mod tests {
         let data = TaggedValue::from_i64(42);
         let proof = vm.acquire_trait_proof(data, view).unwrap();
         vm.worker.type_query_scope = None;
-        let (function, arguments) = vm.prepare_trait_call(proof, 0, &[data]).unwrap();
+        let mut out_args = [TaggedValue::UNIT; runtime::GP_REGISTER_COUNT];
+        let (function, arg_len) = vm
+            .prepare_trait_call(proof, 0, &[data], &mut out_args)
+            .unwrap();
+        let arguments = out_args[..arg_len].to_vec();
         assert_eq!(function, FuncId(2));
         assert_eq!(arguments, vec![proof, data]);
         assert_eq!(vm.shared.trait_registry.read(0).proofs.len(), 1);
