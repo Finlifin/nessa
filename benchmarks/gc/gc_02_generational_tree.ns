@@ -1,0 +1,146 @@
+use std.io.println
+use std.runtime
+use std.time.monotonic_nanos
+
+struct TreeNode {
+    item: i64,
+    left: ?TreeNode,
+    right: ?TreeNode,
+}
+
+struct LedgerEntry {
+    id: i64,
+    amount: i64,
+    tag: String,
+    link: ?LedgerEntry,
+}
+
+struct DetailBox {
+    x: i64,
+    y: i64,
+    z: i64,
+}
+
+struct RequestFrame {
+    seq: i64,
+    score: i64,
+    detail: DetailBox,
+    meta: (i64, i64),
+    note: String,
+}
+
+fn make_tree(item: i64, depth: i64) -> TreeNode {
+    if depth <= 0 {
+        TreeNode { item: item, left: null, right: null }
+    } else {
+        let next_depth = depth - 1
+        TreeNode {
+            item: item,
+            left: make_tree(2 * item - 1, next_depth),
+            right: make_tree(2 * item, next_depth),
+        }
+    }
+}
+
+fn check_tree(node: TreeNode) -> i64 {
+    node.left match {
+        l? => {
+            let r = node.right.as(TreeNode)
+            (node.item + check_tree(l) - check_tree(r)) % 1000000007
+        },
+        _ => node.item,
+    }
+}
+
+fn build_old_gen() -> (TreeNode, List, Map, List) {
+    -- Depth 16 binary tree: 131,071 TreeNode structs (~5.2 MiB live)
+    let tree = make_tree(0, 16)
+
+    -- 80,000 linked LedgerEntry structs + Strings (~7.5 MiB live)
+    let entries = List()
+    var prev: ?LedgerEntry = null
+    var i: i64 = 0
+    while i < 80000 {
+        let entry = LedgerEntry {
+            id: i,
+            amount: (i * 37 + 11) % 10000,
+            tag: "acct_" ++ (i % 4096).to_string(),
+            link: prev,
+        }
+        entries.push(entry)
+        prev = entry
+        i += 1
+    }
+
+    -- 8,000-entry Map retaining Strings + references to LedgerEntry (~1.5 MiB live)
+    let index_map = Map()
+    let lookup_keys = List()
+    var k: i64 = 0
+    while k < 8000 {
+        let key = "old_key_" ++ k.to_string()
+        index_map.set(key, entries.get((k * 10).as(usize)))
+        lookup_keys.push(key)
+        k += 1
+    }
+
+    (tree, entries, index_map, lookup_keys)
+}
+
+fn churn_young_gen(iters: i64, entries: List, index_map: Map, lookup_keys: List) -> i64 {
+    var acc: i64 = 0
+    var seed: i64 = 123456789
+    var i: i64 = 0
+    while i < iters {
+        seed = (seed * 1103515245 + 12345) % 1000000007
+        let detail = DetailBox {
+            x: i % 97,
+            y: seed % 509,
+            z: (i + seed) % 1013,
+        }
+        let note = if i % 8 == 0 {
+            "req_ephemeral_" ++ "payload_chunk"
+        } else {
+            "req_fast"
+        }
+        let frame = RequestFrame {
+            seq: i,
+            score: seed % 4096,
+            detail: detail,
+            meta: (detail.x, detail.y),
+            note: note,
+        }
+        acc = (acc + frame.score + frame.detail.z + frame.meta.0 + frame.meta.1 + frame.note.len()) % 1000000007
+        if i % 256 == 0 {
+            let idx = (seed % 80000).as(usize)
+            let old_e = entries.get(idx).as(LedgerEntry)
+            acc = (acc + old_e.amount + old_e.tag.len()) % 1000000007
+        }
+        if i % 1024 == 0 {
+            let key_idx = (seed % 8000).as(usize)
+            let lookup_key = lookup_keys.get(key_idx).as(String)
+            let found = index_map.get(lookup_key).as(LedgerEntry)
+            acc = (acc + found.id) % 1000000007
+        }
+        i += 1
+    }
+    acc
+}
+
+fn main() {
+    -- Construct ~14-16 MiB tenured live pointer graph and settle into old-gen.
+    let (tree, entries, index_map, lookup_keys) = build_old_gen()
+    let _ = runtime.collect_garbage()
+
+    let gc_before = runtime.gc_collections()
+    let t0 = monotonic_nanos()
+    let churn_chk = churn_young_gen(2000000, entries, index_map, lookup_keys)
+    let tree_chk = check_tree(tree)
+    let sample_entry = index_map.get("old_key_4095").as(LedgerEntry)
+    let ans = (churn_chk + tree_chk + sample_entry.amount + entries.len() + index_map.len()) % 1000000007
+    let t1 = monotonic_nanos()
+    let gc_after = runtime.gc_collections()
+    let ms = (t1 - t0).as(f64) / 1000000.0
+    println("KERNEL_MS:" ++ ms.to_string())
+    println("GC_COLLECTIONS:" ++ (gc_after - gc_before).to_string())
+    println("CHECKSUM:" ++ ans.to_string())
+}

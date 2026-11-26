@@ -1,0 +1,160 @@
+{
+  "timestamp": "2026-11-26T22:58:09+0800",
+  "git_rev": "e73ba3f",
+  "nessa_bin": "/home/fin/nessa2/target/release/nessa",
+  "mode": "nsbc_jit",
+  "warmup": 1,
+  "runs": 5,
+  "env_overrides": {},
+  "benchmarks": {
+    "gc_01_ephemeral_alloc": {
+      "kernel_ms": 2857.807,
+      "kernel_min_ms": 2400.349,
+      "kernel_max_ms": 3053.012,
+      "wall_ms": 2883.933,
+      "user_ms": 2865.972,
+      "sys_ms": 25.031,
+      "rss_mib": 93.57,
+      "checksum": "553650883",
+      "kernel_samples_ms": [
+        3053.012,
+        2400.349,
+        2762.703,
+        3005.741,
+        2857.807
+      ],
+      "gc_collections": 5
+    },
+    "gc_02_generational_tree": {
+      "kernel_ms": 2431.003,
+      "kernel_min_ms": 2377.441,
+      "kernel_max_ms": 2537.765,
+      "wall_ms": 2499.567,
+      "user_ms": 2594.785,
+      "sys_ms": 21.779,
+      "rss_mib": 121.3,
+      "checksum": "849474434",
+      "kernel_samples_ms": [
+        2537.765,
+        2400.339,
+        2377.441,
+        2484.937,
+        2431.003
+      ],
+      "gc_collections": 8
+    },
+    "gc_03_graph_mutation": {
+      "kernel_ms": 593.5,
+      "kernel_min_ms": 564.663,
+      "kernel_max_ms": 607.586,
+      "wall_ms": 638.099,
+      "user_ms": 640.289,
+      "sys_ms": 19.749,
+      "rss_mib": 105.69,
+      "checksum": "318847564",
+      "kernel_samples_ms": [
+        583.779,
+        607.586,
+        593.5,
+        564.663,
+        599.861
+      ],
+      "gc_collections": 3
+    },
+    "gc_04_multicore_alloc_stw": {
+      "kernel_ms": 819.588,
+      "kernel_min_ms": 790.587,
+      "kernel_max_ms": 893.853,
+      "wall_ms": 936.647,
+      "user_ms": 5377.955,
+      "sys_ms": 478.355,
+      "rss_mib": 105.55,
+      "checksum": "555906003",
+      "kernel_samples_ms": [
+        893.853,
+        819.588,
+        790.587,
+        822.655,
+        816.541
+      ],
+      "gc_collections": 4,
+      "probe": {
+        "probe_samples": 65536.0,
+        "pause_us_p50": 0.97,
+        "pause_us_p95": 2.01,
+        "pause_us_p99": 2.8,
+        "pause_us_max": 1496.4
+      }
+    },
+    "gc_05_large_objects_external_rc": {
+      "kernel_ms": 120.272,
+      "kernel_min_ms": 112.903,
+      "kernel_max_ms": 127.053,
+      "wall_ms": 150.889,
+      "user_ms": 146.64,
+      "sys_ms": 24.618,
+      "rss_mib": 113.36,
+      "checksum": "444793400",
+      "kernel_samples_ms": [
+        120.272,
+        116.747,
+        112.903,
+        124.006,
+        127.053
+      ],
+      "gc_collections": 21
+    },
+    "gc_06_deep_stack_continuations": {
+      "kernel_ms": 2112.185,
+      "kernel_min_ms": 2091.658,
+      "kernel_max_ms": 2172.673,
+      "wall_ms": 2141.117,
+      "user_ms": 2139.0,
+      "sys_ms": 20.929,
+      "rss_mib": 94.0,
+      "checksum": "394258867",
+      "kernel_samples_ms": [
+        2096.479,
+        2112.185,
+        2091.658,
+        2172.673,
+        2137.174
+      ],
+      "gc_collections": 4
+    },
+    "04_struct_binary_trees": {
+      "kernel_ms": 328.906,
+      "kernel_min_ms": 327.029,
+      "kernel_max_ms": 331.609,
+      "wall_ms": 357.753,
+      "user_ms": 347.53,
+      "sys_ms": 22.911,
+      "rss_mib": 93.65,
+      "checksum": "-21826",
+      "kernel_samples_ms": [
+        328.906,
+        327.029,
+        329.588,
+        331.609,
+        328.618
+      ]
+    },
+    "08_closure_pipeline": {
+      "kernel_ms": 183.141,
+      "kernel_min_ms": 178.64,
+      "kernel_max_ms": 190.324,
+      "wall_ms": 210.767,
+      "user_ms": 203.842,
+      "sys_ms": 8.15,
+      "rss_mib": 41.64,
+      "checksum": "425345750",
+      "kernel_samples_ms": [
+        178.64,
+        183.141,
+        183.071,
+        190.324,
+        186.934
+      ]
+    }
+  }
+}

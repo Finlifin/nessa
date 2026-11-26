@@ -1,0 +1,197 @@
+use std.io.println
+use std.runtime
+use std.sync.AtomicBool
+use std.task
+use std.time.monotonic_nanos
+
+struct SubSpan {
+    x: i64,
+    y: i64,
+    z: i64,
+}
+
+struct WorkerRecord {
+    worker_id: i64,
+    seq: i64,
+    span: SubSpan,
+    pair: (i64, i64),
+    text: String,
+}
+
+async effect alloc_worker(worker_id: i64, iters: i64, shared_ring: List) -> i64
+async effect latency_probe(stop_flag: AtomicBool) -> (List, i64)
+
+fn sort_i64_list(arr: List, lo: i64, hi: i64) -> Unit {
+    if lo >= hi {
+        return ()
+    }
+    let mid = lo + (hi - lo) / 2
+    let pivot = arr.get(mid.as(usize)).as(i64)
+    var i = lo
+    var j = hi
+    while i <= j {
+        while arr.get(i.as(usize)).as(i64) < pivot {
+            i += 1
+        }
+        while arr.get(j.as(usize)).as(i64) > pivot {
+            j -= 1
+        }
+        if i <= j {
+            let tmp = arr.get(i.as(usize))
+            arr.set(i.as(usize), arr.get(j.as(usize)))
+            arr.set(j.as(usize), tmp)
+            i += 1
+            j -= 1
+        }
+    }
+    if lo < j {
+        sort_i64_list(arr, lo, j)
+    }
+    if i < hi {
+        sort_i64_list(arr, i, hi)
+    }
+}
+
+fn worker_body(worker_id: i64, iters: i64, shared_ring: List) -> i64 {
+    let local_window = List()
+    var w: i64 = 0
+    while w < 256 {
+        local_window.push(WorkerRecord {
+            worker_id: worker_id,
+            seq: w,
+            span: SubSpan { x: worker_id, y: w, z: 0 },
+            pair: (worker_id, w),
+            text: "init",
+        })
+        w += 1
+    }
+
+    var state: i64 = (worker_id + 1) * 104729
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < iters {
+        state = (state * 1664525 + 1013904223) % 1000000007
+        let span = SubSpan {
+            x: state % 991,
+            y: (i + worker_id * 31) % 997,
+            z: (state + i) % 1009,
+        }
+        let txt = if i % 8 == 0 {
+            "worker_payload_" ++ "segment"
+        } else {
+            "w_fast"
+        }
+        let rec = WorkerRecord {
+            worker_id: worker_id,
+            seq: i,
+            span: span,
+            pair: (span.x, span.y),
+            text: txt,
+        }
+        let slot = (i % 256).as(usize)
+        local_window.set(slot, rec)
+        if i % 64 == 0 {
+            let shared_slot = ((worker_id * 64) + ((i / 64) % 64)).as(usize)
+            shared_ring.set(shared_slot, rec)
+        }
+        let read_rec = local_window.get(slot).as(WorkerRecord)
+        acc = (acc + read_rec.span.z + read_rec.pair.0 + read_rec.pair.1 + read_rec.text.len()) % 1000000007
+        i += 1
+    }
+    acc
+}
+
+fn run_multicore_workload(iters: i64, shared_ring: List, stop_flag: AtomicBool) -> #[alloc_worker, latency_probe] (i64, List, i64) {
+    let probe_fut = latency_probe(stop_flag)#
+    let f0 = alloc_worker(0, iters, shared_ring)#
+    let f1 = alloc_worker(1, iters, shared_ring)#
+    let f2 = alloc_worker(2, iters, shared_ring)#
+    let f3 = alloc_worker(3, iters, shared_ring)#
+    let results = [f0, f1, f2, f3].await_all()
+    stop_flag.store(true)
+    let (samples, max_gap_ns) = probe_fut.await
+    let c0 = results.get(0).as(i64)
+    let c1 = results.get(1).as(i64)
+    let c2 = results.get(2).as(i64)
+    let c3 = results.get(3).as(i64)
+    let checksum = (c0 + c1 * 3 + c2 * 7 + c3 * 11) % 1000000007
+    (checksum, samples, max_gap_ns)
+}
+
+fn main() {
+    let shared_ring = List()
+    var r: i64 = 0
+    while r < 256 {
+        shared_ring.push(WorkerRecord {
+            worker_id: -1,
+            seq: r,
+            span: SubSpan { x: 0, y: r, z: 0 },
+            pair: (0, r),
+            text: "seed",
+        })
+        r += 1
+    }
+
+    -- Tiny warm-up wave so auxiliary worker threads are spawned before timed window.
+    let warm_stop = AtomicBool.new(false)
+    let _warm = run_multicore_workload(500, shared_ring, warm_stop) # {
+        async alloc_worker(wid, iters, ring) => worker_body(wid, iters, ring),
+        async latency_probe(flag) => {
+            let empty = List()
+            while not flag.load() {
+                task.yield_now()
+            }
+            (empty, 0)
+        },
+    }
+    let _ = runtime.collect_garbage()
+
+    let stop_flag = AtomicBool.new(false)
+    let gc_before = runtime.gc_collections()
+    let t0 = monotonic_nanos()
+    let (checksum, samples, max_gap_ns) = run_multicore_workload(500000, shared_ring, stop_flag) # {
+        async alloc_worker(wid, iters, ring) => worker_body(wid, iters, ring),
+        async latency_probe(flag) => {
+            let gaps = List()
+            var max_gap: i64 = 0
+            var last = monotonic_nanos()
+            while not flag.load() {
+                task.yield_now()
+                let now = monotonic_nanos()
+                let gap = now - last
+                if gap > max_gap {
+                    max_gap = gap
+                }
+                if gaps.len() < 65536 {
+                    gaps.push(gap)
+                }
+                last = now
+            }
+            (gaps, max_gap)
+        },
+    }
+    let t1 = monotonic_nanos()
+    let gc_after = runtime.gc_collections()
+    let ms = (t1 - t0).as(f64) / 1000000.0
+
+    let n = samples.len()
+    var p50_us: f64 = 0.0
+    var p95_us: f64 = 0.0
+    var p99_us: f64 = 0.0
+    if n > 0 {
+        sort_i64_list(samples, 0, n - 1)
+        p50_us = samples.get(((n - 1) * 50 / 100).as(usize)).as(i64).as(f64) / 1000.0
+        p95_us = samples.get(((n - 1) * 95 / 100).as(usize)).as(i64).as(f64) / 1000.0
+        p99_us = samples.get(((n - 1) * 99 / 100).as(usize)).as(i64).as(f64) / 1000.0
+    }
+    let max_us = max_gap_ns.as(f64) / 1000.0
+
+    println("KERNEL_MS:" ++ ms.to_string())
+    println("GC_COLLECTIONS:" ++ (gc_after - gc_before).to_string())
+    println("PROBE_SAMPLES:" ++ n.to_string())
+    println("PAUSE_US_P50:" ++ p50_us.to_string())
+    println("PAUSE_US_P95:" ++ p95_us.to_string())
+    println("PAUSE_US_P99:" ++ p99_us.to_string())
+    println("PAUSE_US_MAX:" ++ max_us.to_string())
+    println("CHECKSUM:" ++ checksum.to_string())
+}

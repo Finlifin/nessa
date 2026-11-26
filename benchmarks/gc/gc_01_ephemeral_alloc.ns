@@ -1,0 +1,59 @@
+use std.io.println
+use std.runtime
+use std.time.monotonic_nanos
+
+struct SubPayload {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+struct EphemeralPacket {
+    id: i64,
+    tag: i64,
+    sub: SubPayload,
+    pair: (i64, i64),
+    label: String,
+}
+
+fn run_ephemeral_alloc(iters: i64) -> i64 {
+    var checksum: i64 = 0
+    var state: i64 = 987654321
+    var i: i64 = 0
+    while i < iters {
+        state = (state * 1664525 + 1013904223) % 1000000007
+        let tag = state % 16
+        let sub = SubPayload {
+            a: i,
+            b: state % 997,
+            c: (i * 7 + tag) % 1009,
+        }
+        let label = if i % 4 == 0 {
+            if tag < 8 { "pkt_alpha_" ++ "0123456789" } else { "pkt_beta__" ++ "abcdefghij" }
+        } else {
+            "static_pkt"
+        }
+        let pkt = EphemeralPacket {
+            id: i,
+            tag: tag,
+            sub: sub,
+            pair: (sub.b, sub.c),
+            label: label,
+        }
+        checksum = (checksum + pkt.sub.a + pkt.pair.0 + pkt.pair.1 + pkt.label.len() + pkt.tag) % 1000000007
+        i += 1
+    }
+    checksum
+}
+
+fn main() {
+    let gc_before = runtime.gc_collections()
+    let t0 = monotonic_nanos()
+    let ans = run_ephemeral_alloc(2500000)
+    let t1 = monotonic_nanos()
+    let gc_after = runtime.gc_collections()
+    let ms = (t1 - t0).as(f64) / 1000000.0
+    println("KERNEL_MS:" ++ ms.to_string())
+    println("GC_COLLECTIONS:" ++ (gc_after - gc_before).to_string())
+    println("CHECKSUM:" ++ ans.to_string())
+}

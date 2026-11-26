@@ -1,0 +1,136 @@
+use std.io.println
+use std.runtime
+use std.time.monotonic_nanos
+
+struct GraphNode {
+    id: i64,
+    value: i64,
+    primary: ?GraphNode,
+    secondary: ?GraphNode,
+    label: String,
+}
+
+struct ScratchPad {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+fn build_old_graph(count: i64) -> List {
+    let nodes = List()
+    var i: i64 = 0
+    while i < count {
+        let node = GraphNode {
+            id: i,
+            value: (i * 17 + 3) % 9973,
+            primary: null,
+            secondary: null,
+            label: "init_" ++ (i % 256).to_string(),
+        }
+        nodes.push(node)
+        i += 1
+    }
+    var j: i64 = 0
+    while j < count {
+        let cur = nodes.get(j.as(usize)).as(GraphNode)
+        let next_idx = ((j * 7 + 13) % count).as(usize)
+        cur.primary = nodes.get(next_idx).as(GraphNode)
+        j += 1
+    }
+    nodes
+}
+
+fn run_mutation_bench(nodes: List, iters: i64) -> i64 {
+    let count = nodes.len()
+    var seed: i64 = 42424242
+    var i: i64 = 0
+    var aux_acc: i64 = 0
+
+    while i < iters {
+        seed = (seed * 1664525 + 1013904223) % 1000000007
+        let src_idx = (seed % count).as(usize)
+        let dst_idx = ((seed / 7 + i) % count).as(usize)
+
+        let src = nodes.get(src_idx).as(GraphNode)
+        let dst = nodes.get(dst_idx).as(GraphNode)
+
+        -- 1. Scalar field write (write barrier scalar fast-skip candidate)
+        src.value = (src.value + (seed % 131) + 1) % 1000003
+
+        -- 2. Old -> old heap reference write
+        src.primary = dst
+
+        -- 3. Old -> young heap reference writes into both struct field and old-gen List
+        if i % 2 == 0 {
+            let young_label = if i % 8 == 0 {
+                "mut_young_" ++ "edge_tag"
+            } else {
+                "mut_fast"
+            }
+            let young_node = GraphNode {
+                id: i,
+                value: seed % 10007,
+                primary: dst,
+                secondary: null,
+                label: young_label,
+            }
+            src.secondary = young_node
+            src.label = young_label
+            if i % 10 == 0 {
+                nodes.set(src_idx, young_node)
+            }
+        } else {
+            -- Ephemeral allocation pressure to force repeated GCs mid-mutation
+            let pad = ScratchPad {
+                a: i % 97,
+                b: seed % 101,
+                c: (i + seed) % 103,
+                d: (i * 3) % 107,
+            }
+            let tmp = GraphNode {
+                id: -1,
+                value: pad.a + pad.b,
+                primary: null,
+                secondary: null,
+                label: "tmp_edge",
+            }
+            aux_acc = (aux_acc + tmp.value + pad.c + pad.d + tmp.label.len()) % 1000000007
+        }
+
+        i += 1
+    }
+
+    -- Verify every reachable old->young and old->old edge survived all collections.
+    var checksum: i64 = aux_acc
+    var k: i64 = 0
+    while k < count {
+        let n = nodes.get(k.as(usize)).as(GraphNode)
+        checksum = (checksum + n.id + n.value + n.label.len()) % 1000000007
+        n.primary match {
+            p? => checksum = (checksum + p.value) % 1000000007,
+            _ => {},
+        }
+        n.secondary match {
+            s? => checksum = (checksum + s.id + s.label.len()) % 1000000007,
+            _ => {},
+        }
+        k += 1
+    }
+    checksum
+}
+
+fn main() {
+    let nodes = build_old_graph(32768)
+    let _ = runtime.collect_garbage()
+
+    let gc_before = runtime.gc_collections()
+    let t0 = monotonic_nanos()
+    let ans = run_mutation_bench(nodes, 1800000)
+    let t1 = monotonic_nanos()
+    let gc_after = runtime.gc_collections()
+    let ms = (t1 - t0).as(f64) / 1000000.0
+    println("KERNEL_MS:" ++ ms.to_string())
+    println("GC_COLLECTIONS:" ++ (gc_after - gc_before).to_string())
+    println("CHECKSUM:" ++ ans.to_string())
+}

@@ -1,0 +1,139 @@
+use std.io.println
+use std.runtime
+use std.time.monotonic_nanos
+
+effect fork_branch(seed: i64, catch k) -> i64
+
+struct ChurnLeaf {
+    x: i64,
+    y: i64,
+    z: i64,
+}
+
+struct FramePayload {
+    depth: i64,
+    token: i64,
+    leaf: ChurnLeaf,
+    label: String,
+    pair: (i64, i64),
+}
+
+struct ClosureAnchor {
+    base: i64,
+    prefix: String,
+}
+
+struct BranchRunner {
+    churn_iters: i64,
+}
+
+fn young_churn(iters: i64, seed: i64) -> i64 {
+    var acc: i64 = 0
+    var s: i64 = seed + 13579
+    var i: i64 = 0
+    while i < iters {
+        s = (s * 1664525 + 1013904223) % 1000000007
+        let leaf = ChurnLeaf {
+            x: s % 251,
+            y: i % 257,
+            z: (s + i) % 509,
+        }
+        let lbl = if i % 8 == 0 {
+            "churn_frame_" ++ "payload"
+        } else {
+            "c_fast"
+        }
+        let p = FramePayload {
+            depth: i % 64,
+            token: s % 997,
+            leaf: leaf,
+            label: lbl,
+            pair: (leaf.x, leaf.y),
+        }
+        acc = (acc + p.token + p.leaf.z + p.pair.0 + p.pair.1 + p.label.len()) % 1000000007
+        i += 1
+    }
+    acc
+}
+
+impl BranchRunner {
+    pub fn split(self, seed: i64, catch k) -> i64 handles(fork_branch) {
+        -- Clone continuation while deep stack frames and live closures are captured.
+        let k_clone = k.clone()
+        let c1 = young_churn(self.churn_iters, seed)
+        let first = k_clone(seed + 1)
+        let c2 = young_churn(self.churn_iters, seed + 37)
+        let second = k(seed + 2)
+        (first + second + c1 + c2) % 1000000007
+    }
+}
+
+fn build_closure_pool(count: i64) -> List {
+    let pool = List()
+    var i: i64 = 0
+    while i < count {
+        let anchor = ClosureAnchor {
+            base: i * 19 + 7,
+            prefix: "closure_env_" ++ i.to_string(),
+        }
+        let factor = (i % 7) + 1
+        let closure: fn(i64) -> i64 = |x| (x * factor + anchor.base + anchor.prefix.len()) % 1000000007
+        pool.push(closure)
+        i += 1
+    }
+    pool
+}
+
+fn deep_recurse(depth: i64, seed: i64, closures: List) -> #fork_branch i64 {
+    let leaf = ChurnLeaf {
+        x: depth,
+        y: seed % 997,
+        z: (depth * 13 + seed) % 1009,
+    }
+    let payload = FramePayload {
+        depth: depth,
+        token: (seed * 31 + depth * 17) % 1000003,
+        leaf: leaf,
+        label: "frame_" ++ depth.to_string() ++ "_" ++ (seed % 32).to_string(),
+        pair: (depth, seed % 997),
+    }
+    let fn_idx = (depth % closures.len()).as(usize)
+    let f = closures.get(fn_idx).as(fn(i64) -> i64)
+    let local_val = f(payload.token)
+
+    if depth <= 0 {
+        let branch_delta = fork_branch(seed)#
+        (local_val + branch_delta + payload.leaf.z + payload.label.len() + payload.pair.0 + payload.pair.1) % 1000000007
+    } else {
+        let sub = deep_recurse(depth - 1, seed + 3, closures)#
+        -- Touch captured frame locals after returning across continuation resume & GC!
+        let verify_val = f(payload.token)
+        (sub + local_val + verify_val + payload.leaf.z + payload.label.len() + payload.pair.0) % 1000000007
+    }
+}
+
+fn run_round(depth: i64, seed: i64, churn_iters: i64, closures: List) -> i64 {
+    handles(fork_branch) let runner = BranchRunner { churn_iters: churn_iters }
+    deep_recurse(depth, seed, closures)#
+}
+
+fn main() {
+    let closures = build_closure_pool(64)
+    let _ = runtime.collect_garbage()
+
+    let gc_before = runtime.gc_collections()
+    let t0 = monotonic_nanos()
+    var checksum: i64 = 0
+    var r: i64 = 0
+    while r < 24 {
+        let round_val = run_round(80, r * 101 + 17, 45000, closures)
+        checksum = (checksum + round_val * (r + 1)) % 1000000007
+        r += 1
+    }
+    let t1 = monotonic_nanos()
+    let gc_after = runtime.gc_collections()
+    let ms = (t1 - t0).as(f64) / 1000000.0
+    println("KERNEL_MS:" ++ ms.to_string())
+    println("GC_COLLECTIONS:" ++ (gc_after - gc_before).to_string())
+    println("CHECKSUM:" ++ checksum.to_string())
+}
