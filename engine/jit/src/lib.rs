@@ -69,6 +69,9 @@ pub mod layout {
     pub const GC_META_ORDINARY_3WORDS: i32 = 3 << 3;
     /// Mask extracting only `PayloadRole` bits `19..=21` (`0` == `Ordinary`).
     pub const GC_META_ROLE_MASK: i32 = 0x0038_0000;
+    /// Maximum total object byte size eligible for inline bump-pointer allocation
+    /// (matches `gc`'s `LARGE_OBJECT_THRESHOLD = 8192`).
+    pub const SMALL_OBJECT_MAX_BYTES: usize = 8192;
 
     pub const INTRINSIC_I64_RAW: u32 = Intrinsic::I64.type_index().as_u32();
     pub const INTRINSIC_U64_RAW: u32 = Intrinsic::U64.type_index().as_u32();
@@ -81,6 +84,7 @@ pub mod layout {
         assert!(ObjectHeader::SIZE == 16);
         assert!(std::mem::offset_of!(ObjectHeader, type_index) == 0);
         assert!(std::mem::offset_of!(ObjectHeader, gc_meta) == 4);
+        assert!(std::mem::offset_of!(ObjectHeader, hash_or_fwd) == 8);
         assert!(INTRINSIC_I64_RAW == 9);
         assert!(INTRINSIC_F64_RAW == 13);
         assert!(INTRINSIC_BOOL_RAW == 14);
@@ -332,6 +336,12 @@ pub struct JitRuntimeCtx {
     pub preempt_requested_ptr: *const u8,
     /// Pointer to `SharedVm::aux_started` byte (`0` in single-worker mode).
     pub aux_started_ptr: *const u8,
+    /// Pointer to `Heap`'s `#[repr(C)] [cursor: usize, limit: usize]` bump-pointer pair.
+    pub bump_pointer_ptr: *mut usize,
+    /// Pointer to `Heap`'s mutable `stripe_cursor: u32`.
+    pub stripe_cursor_ptr: *mut u32,
+    /// Base address of MMTk's global side unlogged-bit table (`SideLogBitLayout::base_addr`).
+    pub side_log_bit_base: usize,
     /// Remaining safepoint budget in the current task slice.
     pub slice_safepoints: u32,
     /// `1` if scheduler currently has other ready tasks, `0` otherwise.
@@ -351,6 +361,9 @@ impl JitRuntimeCtx {
     pub const OFF_GC_REQ_PTR: i32 = std::mem::offset_of!(Self, gc_requested_ptr) as i32;
     pub const OFF_PREEMPT_REQ_PTR: i32 = std::mem::offset_of!(Self, preempt_requested_ptr) as i32;
     pub const OFF_AUX_STARTED_PTR: i32 = std::mem::offset_of!(Self, aux_started_ptr) as i32;
+    pub const OFF_BUMP_POINTER_PTR: i32 = std::mem::offset_of!(Self, bump_pointer_ptr) as i32;
+    pub const OFF_STRIPE_CURSOR_PTR: i32 = std::mem::offset_of!(Self, stripe_cursor_ptr) as i32;
+    pub const OFF_SIDE_LOG_BIT_BASE: i32 = std::mem::offset_of!(Self, side_log_bit_base) as i32;
     pub const OFF_SLICE_SAFEPOINTS: i32 = std::mem::offset_of!(Self, slice_safepoints) as i32;
     pub const OFF_HAS_OTHER_READY: i32 = std::mem::offset_of!(Self, has_other_ready) as i32;
     pub const OFF_ALLOW_TIER_UP: i32 = std::mem::offset_of!(Self, allow_tier_up) as i32;
@@ -415,8 +428,9 @@ pub struct JitHelpers {
         vm_opaque: *mut c_void,
         dst_reg: u32,
         canon_ty_raw: u32,
-        words: u32,
+        packed_words_and_scan: u32,
     ) -> u32,
+    pub write_barrier_slow: unsafe extern "sysv64" fn(vm_opaque: *mut c_void, obj_payload: *mut u8),
     pub call_builtin: unsafe extern "sysv64" fn(
         vm_opaque: *mut c_void,
         pc: u32,
@@ -467,8 +481,9 @@ pub struct JitHelpers {
         vm_opaque: *mut c_void,
         dst_reg: u32,
         canon_ty_raw: u32,
-        words: u32,
+        packed_words_and_scan: u32,
     ) -> u32,
+    pub write_barrier_slow: unsafe extern "C" fn(vm_opaque: *mut c_void, obj_payload: *mut u8),
     pub call_builtin: unsafe extern "C" fn(
         vm_opaque: *mut c_void,
         pc: u32,
@@ -529,6 +544,10 @@ pub struct CompilationInput<'a> {
     /// Returns `Some((guaranteed_slots, clobbers_callee_saved))` when `callee` is a plain
     /// non-closure, non-display, value-only function with `param_count == arg_count`.
     pub fast_direct_callee_slots: &'a dyn Fn(FuncId, u8) -> Option<(u32, bool)>,
+    /// Active GC side log-bit layout for inline generational write barriers (`StickyImmix`).
+    pub side_log_bit: gc::SideLogBitLayout,
+    /// Precomputes the [`gc::ScanKind`] for a canonical `Struct`/`Tuple`/`Newtype` allocation.
+    pub object_scan_kind: &'a dyn Fn(type_pool::TypeIndex) -> gc::ScanKind,
 }
 
 /// Output produced by a backend compiler before sealing in [`CodeCache`].

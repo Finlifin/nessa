@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 
-use gc::{GC_FLAGS, ObjectHeader};
+use gc::{GC_FLAGS, ObjectHeader, ScanKind};
 use jit::{
     CompilationInput, CompileConstant, FieldStoreFastKind, JitConfig, JitEngine, JitExit,
     JitExitKind, JitHelpers, JitMode, JitRuntimeCtx, JitStats, MonomorphicIc,
@@ -53,6 +53,7 @@ static JIT_HELPERS: JitHelpers = JitHelpers {
     store_boxed_f64: helper_store_boxed_f64,
     step_inline_op: helper_step_inline_op,
     alloc_object_fast: helper_alloc_object_fast,
+    write_barrier_slow: helper_write_barrier_slow,
     call_builtin: helper_call_builtin,
     call_op: helper_call_op,
     call_direct_fast: helper_call_direct_fast,
@@ -72,6 +73,7 @@ static JIT_HELPERS: JitHelpers = JitHelpers {
     store_boxed_f64: helper_store_boxed_f64,
     step_inline_op: helper_step_inline_op,
     alloc_object_fast: helper_alloc_object_fast,
+    write_barrier_slow: helper_write_barrier_slow,
     call_builtin: helper_call_builtin,
     call_op: helper_call_op,
     call_direct_fast: helper_call_direct_fast,
@@ -280,6 +282,11 @@ impl Vm {
                 Some((slots, clobbers_cs))
             };
 
+            let side_log_bit = gc::side_log_bit_layout();
+            let object_scan_kind = |ct: type_pool::TypeIndex| -> ScanKind {
+                compute_ordinary_scan_kind(&tp_guard, ct)
+            };
+
             let input = CompilationInput {
                 func_id,
                 instructions,
@@ -295,6 +302,8 @@ impl Vm {
                 list_buf_type_raw,
                 fast_list_builtins,
                 fast_direct_callee_slots: &fast_direct_callee_slots,
+                side_log_bit,
+                object_scan_kind: &object_scan_kind,
             };
             self.worker.jit.compile_function(&input, request_tier2);
         }
@@ -383,6 +392,9 @@ impl Vm {
             gc_requested_ptr: GC_FLAGS.gc_requested.as_ptr().cast::<u8>(),
             preempt_requested_ptr: GC_FLAGS.preempt_requested.as_ptr().cast::<u8>(),
             aux_started_ptr: self.shared.aux_started.as_ptr().cast::<u8>(),
+            bump_pointer_ptr: std::ptr::null_mut(),
+            stripe_cursor_ptr: std::ptr::null_mut(),
+            side_log_bit_base: gc::side_log_bit_layout().base_addr,
             slice_safepoints: self.worker.slice_safepoints,
             has_other_ready: 0,
             allow_tier_up: u8::from(allow_tier_up),
@@ -437,6 +449,8 @@ impl Vm {
 
 #[inline]
 fn refresh_runtime_ctx(rt_ctx: &mut JitRuntimeCtx, vm: &mut Vm, task_id: TaskId) {
+    rt_ctx.bump_pointer_ptr = vm.worker.heap.bump_pointer_ptr();
+    rt_ctx.stripe_cursor_ptr = vm.worker.heap.stripe_cursor_ptr();
     if let Some(task) = vm.task_mut(task_id) {
         rt_ctx.regs_ptr = task.registers.regs.as_mut_ptr().cast::<u64>();
         rt_ctx.slots_len = task.local_slots.len();
@@ -771,25 +785,97 @@ def_jit_helper!(
     }
 );
 
+/// Returns `true` iff every runtime `TaggedValue` of `ty` is strictly guaranteed to be an
+/// immediate (never a heap pointer).
+///
+/// NOTE: `i64`/`u64`/`isize`/`usize`/`f64`/`f32`/`i128`/`u128` MUST return `false` because
+/// out-of-range integers and uncompressible floats are heap-boxed!
+fn is_strictly_non_heap_type(
+    tp: &type_pool::TypePool,
+    ty: type_pool::TypeIndex,
+    depth: u8,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(canon) = tp.canonical_type(ty) else {
+        return false;
+    };
+    if tp.contains_associated_type(canon) {
+        return false;
+    }
+    match &tp.get(canon).kind {
+        TypeKind::Intrinsic(intr) => matches!(
+            intr,
+            Intrinsic::U8
+                | Intrinsic::U16
+                | Intrinsic::U32
+                | Intrinsic::I8
+                | Intrinsic::I16
+                | Intrinsic::I32
+                | Intrinsic::Bool
+                | Intrinsic::Char
+                | Intrinsic::Unit
+                | Intrinsic::NoReturn
+                | Intrinsic::Type
+        ),
+        TypeKind::Enum { variants, .. } => variants.iter().all(|v| v.fields.is_empty()),
+        TypeKind::Optional { inner } => is_strictly_non_heap_type(tp, *inner, depth - 1),
+        _ => false,
+    }
+}
+
+/// Precompute [`ScanKind`] for a canonical `Struct`, `Tuple`, or `Newtype` object allocation.
+///
+/// Marks the object `ScanKind::Leaf` ONLY when every field type is strictly non-heap.
+fn compute_ordinary_scan_kind(
+    tp: &type_pool::TypePool,
+    canon_ty: type_pool::TypeIndex,
+) -> ScanKind {
+    if tp.is_reserved_collection_role(canon_ty) || tp.contains_associated_type(canon_ty) {
+        return ScanKind::AllTagged;
+    }
+    let all_non_heap = match &tp.get(canon_ty).kind {
+        TypeKind::Struct { fields, .. } => fields
+            .iter()
+            .all(|f| is_strictly_non_heap_type(tp, f.ty, 8)),
+        TypeKind::Tuple { elements } => elements
+            .iter()
+            .all(|&el| is_strictly_non_heap_type(tp, el, 8)),
+        TypeKind::Newtype { inner, .. } => is_strictly_non_heap_type(tp, *inner, 8),
+        _ => false,
+    };
+    if all_non_heap {
+        ScanKind::Leaf
+    } else {
+        ScanKind::AllTagged
+    }
+}
+
 def_jit_helper!(
     fn helper_alloc_object_fast(
         vm_opaque: *mut c_void,
         dst_reg: u32,
         canon_ty_raw: u32,
-        words: u32,
+        packed_words_and_scan: u32,
     ) -> u32 {
         // SAFETY: invoked synchronously from compiled JIT code with all live state rooted in `StackContext`.
         let (rt_ctx, session, vm) = unsafe { unpack_ctx(vm_opaque) };
         let type_idx = type_pool::TypeIndex::from_raw(canon_ty_raw);
-        let words_u16 = words as u16;
-        // SAFETY: mutator owns an active execution operation; all payload words are initialized
-        // to `TaggedValue::UNIT` before the object reference is published to `task.registers`.
-        let Some(ptr) = (unsafe { vm.worker.heap.alloc_object(type_idx, words_u16) }) else {
+        let words_u16 = (packed_words_and_scan & 0xFFFF) as u16;
+        let scan_kind = ScanKind::from_bits(packed_words_and_scan >> 16);
+        // SAFETY: mutator owns an active execution operation; `scan_kind` was precomputed from
+        // `TypePool` and all payload words are initialized to `TaggedValue::UNIT` before publication.
+        let Some(ptr) = (unsafe {
+            vm.worker
+                .heap
+                .alloc_object_with_scan_uninit(type_idx, words_u16, scan_kind)
+        }) else {
             session.pending_error = Some(VmError::OutOfMemory);
             return JitExitKind::Trap as u32;
         };
         let base = ptr.as_ptr().cast::<u64>();
-        for i in 0..(words as usize) {
+        for i in 0..usize::from(words_u16) {
             // SAFETY: `i < words_u16` is within the freshly allocated object payload.
             unsafe {
                 base.add(i).write(TaggedValue::UNIT.raw());
@@ -804,6 +890,18 @@ def_jit_helper!(
         task.registers.set(Reg(dst_reg as u8), val);
         refresh_runtime_ctx(rt_ctx, vm, session.task_id);
         0
+    }
+);
+
+def_jit_helper!(
+    fn helper_write_barrier_slow(vm_opaque: *mut c_void, obj_payload: *mut u8) -> () {
+        // SAFETY: invoked synchronously from compiled JIT code after inline unlogged-bit test
+        // on a live managed object payload under an active mutator session.
+        let (_rt_ctx, _session, vm) = unsafe { unpack_ctx(vm_opaque) };
+        if !obj_payload.is_null() {
+            // SAFETY: `obj_payload` is a live managed heap object payload within an active mutator session.
+            unsafe { vm.worker.heap.write_barrier_slow(obj_payload) };
+        }
     }
 );
 
@@ -1171,6 +1269,8 @@ def_jit_helper!(
         rt_ctx.regs_ptr = regs_ptr;
         rt_ctx.slots_ptr = slots_ptr;
         rt_ctx.slots_len = slots_len;
+        rt_ctx.bump_pointer_ptr = vm.worker.heap.bump_pointer_ptr();
+        rt_ctx.stripe_cursor_ptr = vm.worker.heap.stripe_cursor_ptr();
 
         let mut callee_pc = 0u32;
         while session.jit_call_depth < MAX_NATIVE_JIT_CALL_DEPTH {
@@ -1243,6 +1343,8 @@ def_jit_helper!(
                     vm.recycle_frame_slots(recycled);
                 }
                 if fast_ok {
+                    rt_ctx.bump_pointer_ptr = vm.worker.heap.bump_pointer_ptr();
+                    rt_ctx.stripe_cursor_ptr = vm.worker.heap.stripe_cursor_ptr();
                     return 0;
                 }
                 return complete_return_in_jit(rt_ctx, session, vm, callee_exit.pc, ret_val);
@@ -1442,5 +1544,205 @@ fn try_populate_store_ic(vm: &Vm, recv_val: TaggedValue, field_idx: u32, ic: &mu
         ic.expected_gc_meta_masked = expected_gc_meta_masked;
         ic.fast_kind = fast_kind as u32;
         ic.expected_val_type = expected_val_type;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use str_interner::Interner;
+    use type_pool::{FieldInfo, TypeId, TypeInfo, TypePool, VariantInfo};
+
+    #[test]
+    fn compute_ordinary_scan_kind_strictly_classifies_leaf_vs_non_heap_types() {
+        let mut interner = Interner::new();
+        let mut tp = TypePool::with_intrinsics();
+
+        let mk_field = |interner: &mut Interner, name: &str, ty: type_pool::TypeIndex| FieldInfo {
+            name: interner.intern(name),
+            ty,
+            has_default: false,
+            offset: 0,
+        };
+
+        // Nullary-only enum (strictly immediate) vs payload-bearing enum (may be heap-allocated).
+        let nullary_enum = tp.register(TypeInfo {
+            kind: TypeKind::Enum {
+                name: interner.intern("Color"),
+                variants: vec![
+                    VariantInfo {
+                        name: interner.intern("red"),
+                        tag: 0,
+                        fields: vec![],
+                    },
+                    VariantInfo {
+                        name: interner.intern("blue"),
+                        tag: 1,
+                        fields: vec![],
+                    },
+                ],
+            },
+            type_id: TypeId::ZERO,
+            size: 0,
+            align: 0,
+        });
+        let payload_enum = tp.register(TypeInfo {
+            kind: TypeKind::Enum {
+                name: interner.intern("MaybeBox"),
+                variants: vec![
+                    VariantInfo {
+                        name: interner.intern("empty"),
+                        tag: 0,
+                        fields: vec![],
+                    },
+                    VariantInfo {
+                        name: interner.intern("some"),
+                        tag: 1,
+                        fields: vec![mk_field(&mut interner, "v", Intrinsic::Bool.type_index())],
+                    },
+                ],
+            },
+            type_id: TypeId::ZERO,
+            size: 0,
+            align: 0,
+        });
+
+        let opt_bool = tp.intern_structural(TypeKind::Optional {
+            inner: Intrinsic::Bool.type_index(),
+        });
+        let opt_i32 = tp.intern_structural(TypeKind::Optional {
+            inner: Intrinsic::I32.type_index(),
+        });
+        let opt_nullary_enum = tp.intern_structural(TypeKind::Optional {
+            inner: nullary_enum,
+        });
+        let opt_i64 = tp.intern_structural(TypeKind::Optional {
+            inner: Intrinsic::I64.type_index(),
+        });
+        let alias_u16 = tp.register(TypeInfo {
+            kind: TypeKind::Typealias {
+                name: interner.intern("Port"),
+                target: Intrinsic::U16.type_index(),
+            },
+            type_id: TypeId::ZERO,
+            size: 0,
+            align: 0,
+        });
+
+        // Struct containing EVERY allowed strictly non-heap type => ScanKind::Leaf.
+        let leaf_struct = tp.register(TypeInfo {
+            kind: TypeKind::Struct {
+                name: interner.intern("AllLeaf"),
+                fields: vec![
+                    mk_field(&mut interner, "a", Intrinsic::Bool.type_index()),
+                    mk_field(&mut interner, "b", Intrinsic::Char.type_index()),
+                    mk_field(&mut interner, "c", Intrinsic::Unit.type_index()),
+                    mk_field(&mut interner, "d", Intrinsic::NoReturn.type_index()),
+                    mk_field(&mut interner, "e", Intrinsic::Type.type_index()),
+                    mk_field(&mut interner, "f", Intrinsic::U8.type_index()),
+                    mk_field(&mut interner, "g", Intrinsic::U16.type_index()),
+                    mk_field(&mut interner, "h", Intrinsic::U32.type_index()),
+                    mk_field(&mut interner, "i", Intrinsic::I8.type_index()),
+                    mk_field(&mut interner, "j", Intrinsic::I16.type_index()),
+                    mk_field(&mut interner, "k", Intrinsic::I32.type_index()),
+                    mk_field(&mut interner, "l", nullary_enum),
+                    mk_field(&mut interner, "m", opt_bool),
+                    mk_field(&mut interner, "n", opt_i32),
+                    mk_field(&mut interner, "o", opt_nullary_enum),
+                    mk_field(&mut interner, "p", alias_u16),
+                ],
+            },
+            type_id: TypeId::ZERO,
+            size: 0,
+            align: 0,
+        });
+        assert_eq!(compute_ordinary_scan_kind(&tp, leaf_struct), ScanKind::Leaf);
+
+        // Empty struct, leaf tuple, leaf newtype => ScanKind::Leaf.
+        let empty_struct = tp.register(TypeInfo {
+            kind: TypeKind::Struct {
+                name: interner.intern("Empty"),
+                fields: vec![],
+            },
+            type_id: TypeId::ZERO,
+            size: 0,
+            align: 0,
+        });
+        assert_eq!(
+            compute_ordinary_scan_kind(&tp, empty_struct),
+            ScanKind::Leaf
+        );
+
+        let leaf_tuple = tp.intern_structural(TypeKind::Tuple {
+            elements: vec![Intrinsic::I32.type_index(), opt_nullary_enum],
+        });
+        assert_eq!(compute_ordinary_scan_kind(&tp, leaf_tuple), ScanKind::Leaf);
+
+        let leaf_newtype = tp.register(TypeInfo {
+            kind: TypeKind::Newtype {
+                name: interner.intern("Flags"),
+                inner: Intrinsic::U32.type_index(),
+            },
+            type_id: TypeId::ZERO,
+            size: 0,
+            align: 0,
+        });
+        assert_eq!(
+            compute_ordinary_scan_kind(&tp, leaf_newtype),
+            ScanKind::Leaf
+        );
+
+        // EVERY heap-capable type (INCLUDING i64/u64/isize/usize/f64/f32/i128/u128!) MUST be AllTagged!
+        let non_leaf_field_types = [
+            Intrinsic::I64.type_index(),
+            Intrinsic::U64.type_index(),
+            Intrinsic::Isize.type_index(),
+            Intrinsic::Usize.type_index(),
+            Intrinsic::F64.type_index(),
+            Intrinsic::F32.type_index(),
+            Intrinsic::I128.type_index(),
+            Intrinsic::U128.type_index(),
+            Intrinsic::Str.type_index(),
+            Intrinsic::Any.type_index(),
+            Intrinsic::Closure.type_index(),
+            Intrinsic::Continuation.type_index(),
+            opt_i64,
+            payload_enum,
+            leaf_struct,  // nested struct field holds a heap pointer!
+            leaf_newtype, // newtype field holds a heap pointer!
+        ];
+        for (idx, field_ty) in non_leaf_field_types.into_iter().enumerate() {
+            let s = tp.register(TypeInfo {
+                kind: TypeKind::Struct {
+                    name: interner.intern(&format!("HasRef_{idx}")),
+                    fields: vec![
+                        mk_field(&mut interner, "ok", Intrinsic::Bool.type_index()),
+                        mk_field(&mut interner, "ref_field", field_ty),
+                    ],
+                },
+                type_id: TypeId::ZERO,
+                size: 0,
+                align: 0,
+            });
+            assert_eq!(
+                compute_ordinary_scan_kind(&tp, s),
+                ScanKind::AllTagged,
+                "struct with field type {field_ty:?} (case {idx}) must NOT be ScanKind::Leaf"
+            );
+        }
+
+        let i64_newtype = tp.register(TypeInfo {
+            kind: TypeKind::Newtype {
+                name: interner.intern("BigId"),
+                inner: Intrinsic::I64.type_index(),
+            },
+            type_id: TypeId::ZERO,
+            size: 0,
+            align: 0,
+        });
+        assert_eq!(
+            compute_ordinary_scan_kind(&tp, i64_newtype),
+            ScanKind::AllTagged
+        );
     }
 }

@@ -2043,7 +2043,6 @@ fn emit_specialized_loop(
 
             Opcode::Safepoint => {
                 let slow_lbl = asm.new_label();
-                let budget_zero_lbl = asm.new_label();
                 let resume_lbl = asm.new_label();
 
                 asm.mov_rm64(GpReg::Rax, GpReg::R12, JitRuntimeCtx::OFF_GC_REQ_PTR);
@@ -2055,13 +2054,8 @@ fn emit_specialized_loop(
 
                 asm.mov_rm32(GpReg::Rax, GpReg::R12, JitRuntimeCtx::OFF_SLICE_SAFEPOINTS);
                 asm.sub_ri32(GpReg::Rax, 1);
-                asm.jcc(Cond::Be, budget_zero_lbl);
+                asm.jcc(Cond::Be, slow_lbl);
                 asm.mov_mr32(GpReg::R12, JitRuntimeCtx::OFF_SLICE_SAFEPOINTS, GpReg::Rax);
-                asm.jmp(resume_lbl);
-
-                asm.bind(budget_zero_lbl);
-                asm.mov_mi32(GpReg::R12, JitRuntimeCtx::OFF_SLICE_SAFEPOINTS, 1);
-                asm.jmp(slow_lbl);
 
                 asm.bind(resume_lbl);
                 safepoint_stubs.push(SafepointStub {
@@ -2531,16 +2525,19 @@ fn emit_specialized_loop(
         );
     }
 
-    // 7. Emit cold Safepoint Stubs (box state -> call `safepoint` -> reload from `StackContext`!).
+    // 7. Emit cold Safepoint Stubs (box live modified state -> call `safepoint` -> reload live state!).
     for stub in &safepoint_stubs {
         asm.bind(stub.slow_lbl);
+        let live_slots =
+            compute_upward_exposed_slot_mask_from(decoded, stub.resume_pc, &plan.slot_map);
+        let live_regs = compute_upward_exposed_regs_from(decoded, stub.resume_pc);
         emit_box_state_to_stack_context(
             asm,
             input,
             plan,
             &stub.reg_state,
-            u64::MAX,
-            u32::MAX,
+            live_slots,
+            live_regs,
             stub.resume_pc as u32,
             epilogue_lbl,
         );
@@ -2550,9 +2547,9 @@ fn emit_specialized_loop(
         asm.call_r(GpReg::Rax);
         emit_after_helper_check(asm, stub.resume_pc as u32, epilogue_lbl);
 
-        // Safepoint returned `Continue (0)` (e.g. STW GC ran): re-unbox dirty state from `StackContext`
+        // Safepoint returned `Continue (0)` (e.g. STW GC ran): re-unbox live state from `StackContext`
         // and resume the fast loop directly at `resume_lbl`!
-        emit_reload_unboxed_after_safepoint(asm, plan, &stub.reg_state);
+        emit_reload_unboxed_after_safepoint(asm, plan, &stub.reg_state, live_slots, live_regs);
         asm.jmp(stub.resume_lbl);
     }
 
@@ -2579,7 +2576,6 @@ fn emit_fast_loop_jump(
 
             if decoded[target_pc].opcode != Opcode::Safepoint {
                 let slow_lbl = asm.new_label();
-                let budget_zero_lbl = asm.new_label();
                 let resume_lbl = asm.new_label();
 
                 asm.mov_rm64(GpReg::Rax, GpReg::R12, JitRuntimeCtx::OFF_GC_REQ_PTR);
@@ -2591,13 +2587,8 @@ fn emit_fast_loop_jump(
 
                 asm.mov_rm32(GpReg::Rax, GpReg::R12, JitRuntimeCtx::OFF_SLICE_SAFEPOINTS);
                 asm.sub_ri32(GpReg::Rax, 1);
-                asm.jcc(Cond::Be, budget_zero_lbl);
+                asm.jcc(Cond::Be, slow_lbl);
                 asm.mov_mr32(GpReg::R12, JitRuntimeCtx::OFF_SLICE_SAFEPOINTS, GpReg::Rax);
-                asm.jmp(resume_lbl);
-
-                asm.bind(budget_zero_lbl);
-                asm.mov_mi32(GpReg::R12, JitRuntimeCtx::OFF_SLICE_SAFEPOINTS, 1);
-                asm.jmp(slow_lbl);
 
                 asm.bind(resume_lbl);
                 safepoint_stubs.push(SafepointStub {
@@ -2924,10 +2915,20 @@ fn emit_reload_unboxed_after_safepoint(
     asm: &mut Assembler,
     plan: &LoopPlan,
     reg_state: &[Option<ScalarType>; GP_REGISTER_COUNT],
+    live_slot_mask: u64,
+    live_reg_mask: u32,
 ) {
-    if !plan.slots.is_empty() {
+    if plan
+        .slots
+        .iter()
+        .enumerate()
+        .any(|(idx, _)| ((live_slot_mask >> idx) & 1) != 0)
+    {
         asm.mov_rm64(GpReg::Rdx, GpReg::Rbp, plan.slot_dirty_disp);
         for (idx, sv) in plan.slots.iter().enumerate() {
+            if ((live_slot_mask >> idx) & 1) == 0 {
+                continue;
+            }
             let skip_lbl = asm.new_label();
             emit_test_dirty_bit(asm, GpReg::Rdx, idx, skip_lbl);
             asm.mov_rm64(GpReg::Rax, GpReg::R14, ((sv.slot_idx as usize) * 8) as i32);
@@ -2936,12 +2937,19 @@ fn emit_reload_unboxed_after_safepoint(
         }
     }
 
-    if reg_state.iter().any(|t| t.is_some()) {
+    if reg_state
+        .iter()
+        .enumerate()
+        .any(|(r, t)| t.is_some() && ((live_reg_mask >> r) & 1) != 0)
+    {
         asm.mov_rm64(GpReg::Rdx, GpReg::Rbp, plan.reg_dirty_disp);
         for (r, slot) in reg_state.iter().enumerate() {
             let Some(ty) = *slot else {
                 continue;
             };
+            if ((live_reg_mask >> r) & 1) == 0 {
+                continue;
+            }
             let skip_lbl = asm.new_label();
             emit_test_dirty_bit(asm, GpReg::Rdx, r, skip_lbl);
             asm.mov_rm64(GpReg::Rax, GpReg::R13, (r * 8) as i32);

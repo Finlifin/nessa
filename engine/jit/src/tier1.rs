@@ -18,7 +18,7 @@ use crate::layout::{
     GC_META_ORDINARY_1WORD, GC_META_ORDINARY_3WORDS, GC_META_ROLE_AND_WORDS_MASK,
     GC_META_ROLE_MASK, HDR_GC_META_DISP, HDR_TYPE_INDEX_DISP, IMM_BOOL_MASK_NO_BIT7, IMM_F64_TAG,
     IMM_I_SMALL_TAG, IMM_LOW7_MASK, IMM_U_SMALL_TAG, IMM_USIZE_TAG, INTRINSIC_F64_RAW,
-    ROT_F64_TAG_MASK, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNIT,
+    ROT_F64_TAG_MASK, SMALL_OBJECT_MAX_BYTES, TAG_FALSE, TAG_NULL, TAG_TRUE, TAG_UNIT,
 };
 use crate::x86_64::{Assembler, Cond, GpReg, Label, XmmReg};
 use crate::{
@@ -215,7 +215,6 @@ pub(crate) fn emit_inline_safepoint(
     epilogue_lbl: Label,
 ) {
     let slow_lbl = asm.new_label();
-    let budget_zero_lbl = asm.new_label();
     let done_lbl = asm.new_label();
 
     // Check `GC_FLAGS.gc_requested || GC_FLAGS.preempt_requested`.
@@ -226,16 +225,14 @@ pub(crate) fn emit_inline_safepoint(
     asm.or_rr(GpReg::Rax, GpReg::Rcx);
     asm.jcc(Cond::Ne, slow_lbl);
 
-    // Decrement `slice_safepoints`; when budget expires, enter `helper_safepoint`
-    // so live `is_cancelled(task_id)` and `has_other_ready_tasks()` are always polled.
+    // Decrement `slice_safepoints`; when budget expires (`<= 1`), jump directly to `slow_lbl`
+    // without clobbering `slice_safepoints` so `helper_safepoint`'s `saturating_sub(1)` hits 0
+    // and polls live `is_cancelled(task_id)` and `has_other_ready_tasks()`.
     asm.mov_rm32(GpReg::Rax, GpReg::R12, JitRuntimeCtx::OFF_SLICE_SAFEPOINTS);
     asm.sub_ri32(GpReg::Rax, 1);
-    asm.jcc(Cond::Be, budget_zero_lbl);
+    asm.jcc(Cond::Be, slow_lbl);
     asm.mov_mr32(GpReg::R12, JitRuntimeCtx::OFF_SLICE_SAFEPOINTS, GpReg::Rax);
     asm.jmp(done_lbl);
-
-    asm.bind(budget_zero_lbl);
-    asm.mov_mi32(GpReg::R12, JitRuntimeCtx::OFF_SLICE_SAFEPOINTS, 1);
 
     asm.bind(slow_lbl);
     asm.mov_rr(GpReg::Rdi, GpReg::R12);
@@ -245,6 +242,46 @@ pub(crate) fn emit_inline_safepoint(
     emit_after_helper_check(asm, resume_pc, epilogue_lbl);
 
     asm.bind(done_lbl);
+}
+
+/// Emit the inline MMTk global side unlogged-bit test for a live heap object payload in `obj_reg`.
+///
+/// Branches to `slow_lbl` iff the object's unlogged bit equals `layout.unlogged_bit_value`
+/// (unlogged mature object under `StickyImmix`), otherwise branches to `done_lbl`.
+/// Preserves `obj_reg` and `R12..R15`; clobbers `Rcx`, `Rdx`, `Rsi`.
+fn emit_inline_side_log_bit_check(
+    asm: &mut Assembler,
+    layout: gc::SideLogBitLayout,
+    obj_reg: GpReg,
+    slow_lbl: Label,
+    done_lbl: Label,
+) {
+    debug_assert!(layout.enabled);
+    debug_assert!(!matches!(obj_reg, GpReg::Rcx | GpReg::Rdx | GpReg::Rsi));
+
+    let shift_bit = layout.log_bytes_in_region as u8;
+    // rcx = obj_payload >> log_bytes_in_region
+    asm.mov_rr(GpReg::Rcx, obj_reg);
+    if shift_bit != 0 {
+        asm.shr_ri8(GpReg::Rcx, shift_bit);
+    }
+    // rdx = base_addr + (obj_payload >> (log_bytes_in_region + 3))
+    asm.mov_rr(GpReg::Rdx, GpReg::Rcx);
+    asm.shr_ri8(GpReg::Rdx, 3);
+    asm.mov_rm64(GpReg::Rsi, GpReg::R12, JitRuntimeCtx::OFF_SIDE_LOG_BIT_BASE);
+    asm.add_rr(GpReg::Rdx, GpReg::Rsi);
+    // rdx = *(u8*)byte_addr; rcx = (obj_payload >> log_bytes_in_region) & 7
+    asm.movzx_rm8(GpReg::Rdx, GpReg::Rdx, 0);
+    asm.and_ri32(GpReg::Rcx, 7);
+    // bit = (byte >> bit_shift) & 1
+    asm.shr_cl(GpReg::Rdx);
+    asm.test_ri32(GpReg::Rdx, 1);
+    if layout.unlogged_bit_value != 0 {
+        asm.jcc(Cond::Ne, slow_lbl);
+    } else {
+        asm.jcc(Cond::E, slow_lbl);
+    }
+    asm.jmp(done_lbl);
 }
 
 #[inline]
@@ -1007,7 +1044,18 @@ pub(crate) fn emit_baseline_instruction(
             debug_assert!(!ic_ptr.is_null());
             if (input.has_scope)(pc) {
                 let slow_lbl = asm.new_label();
-                let store_ok_lbl = asm.new_label();
+                let store_imm_ok_lbl = asm.new_label();
+                let wb_enabled = input.side_log_bit.enabled;
+                let store_heap_ok_lbl = if wb_enabled {
+                    asm.new_label()
+                } else {
+                    store_imm_ok_lbl
+                };
+                let store_any_ok_lbl = if wb_enabled {
+                    asm.new_label()
+                } else {
+                    store_imm_ok_lbl
+                };
                 let check_f64_lbl = asm.new_label();
                 let check_bool_lbl = asm.new_label();
                 let check_any_lbl = asm.new_label();
@@ -1035,25 +1083,25 @@ pub(crate) fn emit_baseline_instruction(
                 asm.mov_rm64(GpReg::Rsi, GpReg::R13, reg_disp(src_val));
                 asm.mov_rm32(GpReg::Rdi, GpReg::Rdx, MonomorphicIc::OFF_FAST_KIND);
 
-                // SmallI64
+                // SmallI64 (immediate-only: barrier statically elided)
                 asm.cmp_ri32(GpReg::Rdi, FieldStoreFastKind::SmallI64 as i32);
                 asm.jcc(Cond::Ne, check_f64_lbl);
                 asm.mov_rr(GpReg::Rcx, GpReg::Rsi);
                 asm.and_ri32(GpReg::Rcx, IMM_LOW7_MASK as i32);
                 asm.cmp_ri32(GpReg::Rcx, IMM_I_SMALL_TAG as i32);
-                asm.jcc(Cond::E, store_ok_lbl);
+                asm.jcc(Cond::E, store_imm_ok_lbl);
                 asm.jmp(slow_lbl);
 
-                // CanonicalF64
+                // CanonicalF64 (immediate rotated/IMM_F64 elide barrier; 1-word heap box triggers barrier)
                 asm.bind(check_f64_lbl);
                 asm.cmp_ri32(GpReg::Rdi, FieldStoreFastKind::CanonicalF64 as i32);
                 asm.jcc(Cond::Ne, check_bool_lbl);
                 asm.test_ri32(GpReg::Rsi, crate::layout::ROT_F64_TAG_MASK as i32);
-                asm.jcc(Cond::Ne, store_ok_lbl);
+                asm.jcc(Cond::Ne, store_imm_ok_lbl);
                 asm.mov_rr(GpReg::Rcx, GpReg::Rsi);
                 asm.and_ri32(GpReg::Rcx, IMM_LOW7_MASK as i32);
                 asm.cmp_ri32(GpReg::Rcx, IMM_F64_TAG as i32);
-                asm.jcc(Cond::E, store_ok_lbl);
+                asm.jcc(Cond::E, store_imm_ok_lbl);
                 asm.test_rr(GpReg::Rsi, GpReg::Rsi);
                 asm.jcc(Cond::E, slow_lbl);
                 asm.test_ri32(GpReg::Rsi, 0b111);
@@ -1064,23 +1112,23 @@ pub(crate) fn emit_baseline_instruction(
                 asm.mov_rm32(GpReg::Rcx, GpReg::Rsi, HDR_GC_META_DISP);
                 asm.and_ri32(GpReg::Rcx, GC_META_ROLE_AND_WORDS_MASK);
                 asm.cmp_ri32(GpReg::Rcx, GC_META_ORDINARY_1WORD);
-                asm.jcc(Cond::E, store_ok_lbl);
+                asm.jcc(Cond::E, store_heap_ok_lbl);
                 asm.jmp(slow_lbl);
 
-                // Bool
+                // Bool (immediate-only: barrier statically elided)
                 asm.bind(check_bool_lbl);
                 asm.cmp_ri32(GpReg::Rdi, FieldStoreFastKind::Bool as i32);
                 asm.jcc(Cond::Ne, check_any_lbl);
                 asm.mov_rr(GpReg::Rcx, GpReg::Rsi);
                 asm.and_ri32(GpReg::Rcx, IMM_BOOL_MASK_NO_BIT7);
                 asm.cmp_ri32(GpReg::Rcx, TAG_FALSE as i32);
-                asm.jcc(Cond::E, store_ok_lbl);
+                asm.jcc(Cond::E, store_imm_ok_lbl);
                 asm.jmp(slow_lbl);
 
-                // Any
+                // Any (may store heap ref: runtime immediate filter + side log-bit check)
                 asm.bind(check_any_lbl);
                 asm.cmp_ri32(GpReg::Rdi, FieldStoreFastKind::Any as i32);
-                asm.jcc(Cond::E, store_ok_lbl);
+                asm.jcc(Cond::E, store_any_ok_lbl);
 
                 // ExactHeapNominal & OptionalNominal
                 let check_opt_nominal_lbl = asm.new_label();
@@ -1096,7 +1144,7 @@ pub(crate) fn emit_baseline_instruction(
                 asm.cmp_ri32(GpReg::Rdi, FieldStoreFastKind::OptionalNominal as i32);
                 asm.jcc(Cond::Ne, check_opt_i64_lbl);
                 asm.cmp_ri32(GpReg::Rsi, TAG_NULL as i32);
-                asm.jcc(Cond::E, store_ok_lbl);
+                asm.jcc(Cond::E, store_imm_ok_lbl);
 
                 asm.bind(check_heap_nominal_body_lbl);
                 asm.test_rr(GpReg::Rsi, GpReg::Rsi);
@@ -1109,20 +1157,22 @@ pub(crate) fn emit_baseline_instruction(
                 asm.jcc(Cond::Ne, slow_lbl);
                 asm.mov_rm32(GpReg::Rcx, GpReg::Rsi, HDR_GC_META_DISP);
                 asm.test_ri32(GpReg::Rcx, GC_META_ROLE_MASK);
-                asm.jcc(Cond::E, store_ok_lbl);
+                asm.jcc(Cond::E, store_heap_ok_lbl);
                 asm.jmp(slow_lbl);
 
+                // OptionalSmallI64 (immediate-only: barrier statically elided)
                 asm.bind(check_opt_i64_lbl);
                 asm.cmp_ri32(GpReg::Rdi, FieldStoreFastKind::OptionalSmallI64 as i32);
                 asm.jcc(Cond::Ne, check_usize_lbl);
                 asm.cmp_ri32(GpReg::Rsi, TAG_NULL as i32);
-                asm.jcc(Cond::E, store_ok_lbl);
+                asm.jcc(Cond::E, store_imm_ok_lbl);
                 asm.mov_rr(GpReg::Rcx, GpReg::Rsi);
                 asm.and_ri32(GpReg::Rcx, IMM_LOW7_MASK as i32);
                 asm.cmp_ri32(GpReg::Rcx, IMM_I_SMALL_TAG as i32);
-                asm.jcc(Cond::E, store_ok_lbl);
+                asm.jcc(Cond::E, store_imm_ok_lbl);
                 asm.jmp(slow_lbl);
 
+                // Usize (immediate-only: barrier statically elided)
                 asm.bind(check_usize_lbl);
                 asm.cmp_ri32(GpReg::Rdi, FieldStoreFastKind::Usize as i32);
                 asm.jcc(Cond::Ne, slow_lbl);
@@ -1131,9 +1181,38 @@ pub(crate) fn emit_baseline_instruction(
                 asm.cmp_ri32(GpReg::Rcx, IMM_USIZE_TAG as i32);
                 asm.jcc(Cond::Ne, slow_lbl);
 
-                asm.bind(store_ok_lbl);
-                asm.mov_mr64(GpReg::Rax, (imm12 as i32) * 8, GpReg::Rsi);
+                let field_disp = (imm12 as i32) * 8;
+                asm.bind(store_imm_ok_lbl);
+                asm.mov_mr64(GpReg::Rax, field_disp, GpReg::Rsi);
                 asm.jmp(done_lbl);
+
+                let wb_slow_lbl = if wb_enabled {
+                    let wb_lbl = asm.new_label();
+                    let barrier_check_lbl = asm.new_label();
+
+                    asm.bind(store_any_ok_lbl);
+                    asm.mov_mr64(GpReg::Rax, field_disp, GpReg::Rsi);
+                    asm.test_rr(GpReg::Rsi, GpReg::Rsi);
+                    asm.jcc(Cond::E, done_lbl);
+                    asm.test_ri32(GpReg::Rsi, 0b111);
+                    asm.jcc(Cond::Ne, done_lbl);
+                    asm.jmp(barrier_check_lbl);
+
+                    asm.bind(store_heap_ok_lbl);
+                    asm.mov_mr64(GpReg::Rax, field_disp, GpReg::Rsi);
+
+                    asm.bind(barrier_check_lbl);
+                    emit_inline_side_log_bit_check(
+                        asm,
+                        input.side_log_bit,
+                        GpReg::Rax,
+                        wb_lbl,
+                        done_lbl,
+                    );
+                    Some(wb_lbl)
+                } else {
+                    None
+                };
 
                 asm.bind(slow_lbl);
                 asm.mov_rr(GpReg::Rdi, GpReg::R12);
@@ -1143,6 +1222,14 @@ pub(crate) fn emit_baseline_instruction(
                 asm.mov_ri64(GpReg::Rax, input.helpers.store_field_ic as usize as u64);
                 asm.call_r(GpReg::Rax);
                 emit_after_helper_check(asm, pc as u32, epilogue_lbl);
+                if let Some(wb_lbl) = wb_slow_lbl {
+                    asm.jmp(done_lbl);
+                    asm.bind(wb_lbl);
+                    asm.mov_rr(GpReg::Rdi, GpReg::R12);
+                    asm.mov_rr(GpReg::Rsi, GpReg::Rax);
+                    asm.mov_ri64(GpReg::Rax, input.helpers.write_barrier_slow as usize as u64);
+                    asm.call_r(GpReg::Rax);
+                }
                 asm.bind(done_lbl);
             } else {
                 asm.mov_rr(GpReg::Rdi, GpReg::R12);
@@ -1353,16 +1440,95 @@ pub(crate) fn emit_baseline_instruction(
                         TypeKind::Newtype { .. } => 1,
                         _ => return None,
                     };
-                    u16::try_from(words).ok().map(|w| (ct.as_u32(), w as u32))
+                    u16::try_from(words)
+                        .ok()
+                        .map(|w| (ct.as_u32(), w, (input.object_scan_kind)(ct)))
                 });
-            if let Some((canon_raw, words)) = fast_obj {
-                asm.mov_rr(GpReg::Rdi, GpReg::R12);
-                asm.mov_ri64(GpReg::Rsi, dst.0 as u64);
-                asm.mov_ri64(GpReg::Rdx, canon_raw as u64);
-                asm.mov_ri64(GpReg::Rcx, words as u64);
-                asm.mov_ri64(GpReg::Rax, input.helpers.alloc_object_fast as usize as u64);
-                asm.call_r(GpReg::Rax);
-                emit_after_helper_check(asm, pc as u32, epilogue_lbl);
+            if let Some((canon_raw, words_u16, scan_kind)) = fast_obj {
+                let packed_words_and_scan = (words_u16 as u32) | ((scan_kind as u32) << 16);
+                let total_size = gc::ObjectHeader::SIZE + (words_u16 as usize) * 8;
+                if total_size <= SMALL_OBJECT_MAX_BYTES {
+                    let slow_lbl = asm.new_label();
+                    let done_lbl = asm.new_label();
+
+                    // 1. Load bump_pointer_ptr (`#[repr(C)] [cursor: usize, limit: usize]`).
+                    asm.mov_rm64(GpReg::Rcx, GpReg::R12, JitRuntimeCtx::OFF_BUMP_POINTER_PTR);
+                    asm.test_rr(GpReg::Rcx, GpReg::Rcx);
+                    asm.jcc(Cond::E, slow_lbl);
+
+                    // 2. Load `cursor` & `limit`, compute `new_cursor = cursor + total_size`.
+                    asm.mov_rm64(GpReg::Rax, GpReg::Rcx, 0);
+                    asm.mov_rm64(GpReg::Rdx, GpReg::Rcx, 8);
+                    asm.mov_rr(GpReg::Rsi, GpReg::Rax);
+                    asm.add_ri32(GpReg::Rsi, total_size as i32);
+                    asm.jcc(Cond::B, slow_lbl); // CF=1: unsigned overflow
+                    asm.cmp_rr(GpReg::Rsi, GpReg::Rdx);
+                    asm.jcc(Cond::A, slow_lbl); // new_cursor > limit (also catches cursor == limit == 0)
+
+                    // 3. Commit bump pointer `[bump_pointer_ptr] = new_cursor`.
+                    asm.mov_mr64(GpReg::Rcx, 0, GpReg::Rsi);
+
+                    // 4. Load & wrap-increment `stripe_cursor`, assemble `gc_meta`.
+                    asm.mov_rm64(GpReg::Rcx, GpReg::R12, JitRuntimeCtx::OFF_STRIPE_CURSOR_PTR);
+                    asm.mov_rm32(GpReg::Rdx, GpReg::Rcx, 0);
+                    asm.mov_rr(GpReg::Rsi, GpReg::Rdx);
+                    asm.add_ri32(GpReg::Rsi, 1);
+                    asm.mov_mr32(GpReg::Rcx, 0, GpReg::Rsi);
+                    asm.and_ri32(GpReg::Rdx, 0x3F);
+                    asm.shl_ri8(GpReg::Rdx, 22);
+                    let base_gc_meta = ((words_u16 as u32) << 3) | ((scan_kind as u32) << 28);
+                    debug_assert!(base_gc_meta <= i32::MAX as u32);
+                    if base_gc_meta != 0 {
+                        asm.or_ri32(GpReg::Rdx, base_gc_meta as i32);
+                    }
+
+                    // 5. Write 16-byte `ObjectHeader`: `[type_index: u32, gc_meta: u32, hash_or_fwd: 0u64]`.
+                    asm.mov_mi32(GpReg::Rax, 0, canon_raw);
+                    asm.mov_mr32(GpReg::Rax, 4, GpReg::Rdx);
+                    asm.xor_rr(GpReg::Rcx, GpReg::Rcx);
+                    asm.mov_mr64(GpReg::Rax, 8, GpReg::Rcx);
+
+                    // 6. Compute `payload = cursor + 16` and initialize fields `0..words` to `TAG_UNIT`.
+                    asm.add_ri32(GpReg::Rax, gc::ObjectHeader::SIZE as i32);
+                    if words_u16 > 0 {
+                        asm.mov_ri64(GpReg::Rcx, TAG_UNIT);
+                        if words_u16 <= 8 {
+                            for i in 0..usize::from(words_u16) {
+                                asm.mov_mr64(GpReg::Rax, (i as i32) * 8, GpReg::Rcx);
+                            }
+                        } else {
+                            let init_loop_lbl = asm.new_label();
+                            asm.mov_rr(GpReg::Rdx, GpReg::Rax);
+                            asm.mov_ri64(GpReg::Rsi, words_u16 as u64);
+                            asm.bind(init_loop_lbl);
+                            asm.mov_mr64(GpReg::Rdx, 0, GpReg::Rcx);
+                            asm.add_ri32(GpReg::Rdx, 8);
+                            asm.sub_ri32(GpReg::Rsi, 1);
+                            asm.jcc(Cond::Ne, init_loop_lbl);
+                        }
+                    }
+
+                    asm.mov_mr64(GpReg::R13, reg_disp(dst), GpReg::Rax);
+                    asm.jmp(done_lbl);
+
+                    asm.bind(slow_lbl);
+                    asm.mov_rr(GpReg::Rdi, GpReg::R12);
+                    asm.mov_ri64(GpReg::Rsi, dst.0 as u64);
+                    asm.mov_ri64(GpReg::Rdx, canon_raw as u64);
+                    asm.mov_ri64(GpReg::Rcx, packed_words_and_scan as u64);
+                    asm.mov_ri64(GpReg::Rax, input.helpers.alloc_object_fast as usize as u64);
+                    asm.call_r(GpReg::Rax);
+                    emit_after_helper_check(asm, pc as u32, epilogue_lbl);
+                    asm.bind(done_lbl);
+                } else {
+                    asm.mov_rr(GpReg::Rdi, GpReg::R12);
+                    asm.mov_ri64(GpReg::Rsi, dst.0 as u64);
+                    asm.mov_ri64(GpReg::Rdx, canon_raw as u64);
+                    asm.mov_ri64(GpReg::Rcx, packed_words_and_scan as u64);
+                    asm.mov_ri64(GpReg::Rax, input.helpers.alloc_object_fast as usize as u64);
+                    asm.call_r(GpReg::Rax);
+                    emit_after_helper_check(asm, pc as u32, epilogue_lbl);
+                }
             } else {
                 emit_step_inline_call(asm, input, pc as u32, word, epilogue_lbl);
             }
@@ -1613,18 +1779,45 @@ fn emit_call_builtin(
             asm.cmp_rr(GpReg::Rsi, GpReg::Rcx);
             asm.jcc(Cond::Ae, slow_lbl);
 
+            // Keep `Rdi = list_buffer_payload` intact for generational write barrier; compute
+            // element address `&buffer[index]` in `Rsi`.
             asm.shl_ri8(GpReg::Rsi, 3);
-            asm.add_rr(GpReg::Rdi, GpReg::Rsi);
+            asm.add_rr(GpReg::Rsi, GpReg::Rdi);
             if builtin_id == ids::LIST_GET {
-                asm.mov_rm64(GpReg::Rax, GpReg::Rdi, 0);
+                asm.mov_rm64(GpReg::Rax, GpReg::Rsi, 0);
                 asm.mov_mr64(GpReg::R13, 0, GpReg::Rax);
+                asm.jmp(done_lbl);
             } else {
                 asm.mov_rm64(GpReg::Rax, GpReg::R13, 16);
-                asm.mov_mr64(GpReg::Rdi, 0, GpReg::Rax);
-                asm.mov_ri64(GpReg::Rax, TAG_UNIT);
-                asm.mov_mr64(GpReg::R13, 0, GpReg::Rax);
+                asm.mov_mr64(GpReg::Rsi, 0, GpReg::Rax);
+                asm.mov_ri64(GpReg::Rdx, TAG_UNIT);
+                asm.mov_mr64(GpReg::R13, 0, GpReg::Rdx);
+                if input.side_log_bit.enabled {
+                    let wb_slow_lbl = asm.new_label();
+                    // Immediate filter on stored value (`Rax`): skip barrier for null/immediates.
+                    asm.test_rr(GpReg::Rax, GpReg::Rax);
+                    asm.jcc(Cond::E, done_lbl);
+                    asm.test_ri32(GpReg::Rax, 0b111);
+                    asm.jcc(Cond::Ne, done_lbl);
+                    emit_inline_side_log_bit_check(
+                        asm,
+                        input.side_log_bit,
+                        GpReg::Rdi,
+                        wb_slow_lbl,
+                        done_lbl,
+                    );
+
+                    asm.bind(wb_slow_lbl);
+                    // `Rdi` holds `list_buffer_payload`; move to arg2 (`Rsi`) before loading `Rdi = R12`.
+                    asm.mov_rr(GpReg::Rsi, GpReg::Rdi);
+                    asm.mov_rr(GpReg::Rdi, GpReg::R12);
+                    asm.mov_ri64(GpReg::Rax, input.helpers.write_barrier_slow as usize as u64);
+                    asm.call_r(GpReg::Rax);
+                    asm.jmp(done_lbl);
+                } else {
+                    asm.jmp(done_lbl);
+                }
             }
-            asm.jmp(done_lbl);
         }
     }
 
