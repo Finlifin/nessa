@@ -54,6 +54,7 @@ static EXTERNAL_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static EXTERNAL_UNCOLLECTED_BYTES: AtomicUsize = AtomicUsize::new(0);
 static EXTERNAL_PRESSURE_THRESHOLD: AtomicUsize = AtomicUsize::new(DEFAULT_PRESSURE_THRESHOLD);
 static EXTERNAL_GC_NEEDED: AtomicBool = AtomicBool::new(false);
+static EXTERNAL_SHELL_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C, align(8))]
 struct ExternalRcHeader {
@@ -112,6 +113,7 @@ impl ExternalRcHandle {
             });
         }
         EXTERNAL_LIVE_BYTES.fetch_add(capacity, Ordering::Relaxed);
+        crate::stats::add_bytes_allocated_external_rc(capacity as u64);
         let uncollected = EXTERNAL_UNCOLLECTED_BYTES
             .fetch_add(capacity, Ordering::Relaxed)
             .saturating_add(capacity);
@@ -239,6 +241,12 @@ pub(crate) fn init_pressure_threshold(heap_size: usize) {
     EXTERNAL_PRESSURE_THRESHOLD.store(threshold, Ordering::Relaxed);
 }
 
+/// Fast lock-free check for whether external allocation pressure requested a GC.
+#[inline(always)]
+pub(crate) fn is_gc_needed() -> bool {
+    EXTERNAL_GC_NEEDED.load(Ordering::Relaxed)
+}
+
 #[inline]
 pub(crate) fn take_gc_needed() -> bool {
     EXTERNAL_GC_NEEDED.swap(false, Ordering::AcqRel)
@@ -251,7 +259,7 @@ pub fn external_live_bytes() -> usize {
 
 /// Number of GC-managed [`PayloadRole::ExternalRc`] shells currently tracked in the weak registry.
 pub fn external_shell_count() -> usize {
-    REGISTRY.lock().unwrap().len()
+    EXTERNAL_SHELL_COUNT.load(Ordering::Relaxed)
 }
 
 /// Register a newly initialized [`PayloadRole::ExternalRc`] shell, transferring
@@ -270,11 +278,13 @@ pub(crate) unsafe fn register_shell(shell_payload: *mut u8, handle: ExternalRcHa
     unsafe {
         words.write(raw_handle.as_ptr() as usize as u64);
     }
-    REGISTRY.lock().unwrap().push(RegistryEntry {
+    let mut reg = REGISTRY.lock().unwrap();
+    reg.push(RegistryEntry {
         shell,
         raw_handle,
         reachable: false,
     });
+    EXTERNAL_SHELL_COUNT.store(reg.len(), Ordering::Relaxed);
 }
 
 /// Reset reachability flags at the start of a stop-the-world GC cycle.
@@ -282,6 +292,9 @@ pub(crate) unsafe fn register_shell(shell_payload: *mut u8, handle: ExternalRcHa
 /// # Safety
 /// Must be called only while all mutators are stopped at the STW barrier.
 pub(crate) unsafe fn prepare_stw() {
+    if EXTERNAL_SHELL_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let mut reg = REGISTRY.lock().unwrap();
     for entry in reg.iter_mut() {
         entry.reachable = false;
@@ -293,6 +306,9 @@ pub(crate) unsafe fn prepare_stw() {
 /// # Safety
 /// Must be called during STW weak-reference processing after closure completion.
 pub(crate) unsafe fn trace_stw() {
+    if EXTERNAL_SHELL_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let mut reg = REGISTRY.lock().unwrap();
     for entry in reg.iter_mut() {
         if !entry.reachable {
@@ -306,11 +322,23 @@ pub(crate) unsafe fn trace_stw() {
 }
 
 /// Reclaim all unreachable `ExternalRc` shells at the weak fixed point, dropping
-/// their strong reference counts and resetting uncollected external byte pressure.
+/// their strong reference counts and updating uncollected external byte pressure.
+///
+/// Under generational plans (`StickyImmix`), a nursery collection does not reclaim
+/// dead mature shells; therefore `EXTERNAL_UNCOLLECTED_BYTES` is fully cleared only
+/// on exhaustive (full-heap) collections, and otherwise decremented solely by the
+/// bytes actually freed during the nursery sweep.
 ///
 /// # Safety
 /// Must be called during STW weak sweep after the transitive closure fixed point.
-pub(crate) unsafe fn sweep_stw() {
+pub(crate) unsafe fn sweep_stw(is_full_heap: bool) {
+    if EXTERNAL_SHELL_COUNT.load(Ordering::Relaxed) == 0 {
+        if is_full_heap {
+            EXTERNAL_UNCOLLECTED_BYTES.store(0, Ordering::Relaxed);
+            EXTERNAL_GC_NEEDED.store(false, Ordering::Release);
+        }
+        return;
+    }
     let mut dead: Vec<NonNull<ExternalRcHeader>> = Vec::new();
     {
         let mut reg = REGISTRY.lock().unwrap();
@@ -322,12 +350,30 @@ pub(crate) unsafe fn sweep_stw() {
                 false
             }
         });
+        EXTERNAL_SHELL_COUNT.store(reg.len(), Ordering::Relaxed);
     }
-    EXTERNAL_UNCOLLECTED_BYTES.store(0, Ordering::Relaxed);
-    EXTERNAL_GC_NEEDED.store(false, Ordering::Release);
+    let swept_count = dead.len() as u64;
+    let mut freed_bytes = 0usize;
     for raw in dead {
         // SAFETY: Each dead shell owned exactly one strong reference transferred in `register_shell`.
+        let cap = unsafe { raw.as_ref().capacity };
+        freed_bytes = freed_bytes.saturating_add(cap);
         unsafe { ExternalRcHandle::drop_raw(raw) };
+    }
+    crate::stats::add_external_rc_swept(swept_count);
+    if is_full_heap {
+        EXTERNAL_UNCOLLECTED_BYTES.store(0, Ordering::Relaxed);
+        EXTERNAL_GC_NEEDED.store(false, Ordering::Release);
+    } else if freed_bytes > 0 {
+        let mut cur = EXTERNAL_UNCOLLECTED_BYTES.load(Ordering::Relaxed);
+        while let Err(next) = EXTERNAL_UNCOLLECTED_BYTES.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(freed_bytes),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 }
 
@@ -336,6 +382,9 @@ pub(crate) unsafe fn sweep_stw() {
 /// # Safety
 /// Must be called during STW `forward_weak_refs` after unreachable shells were swept.
 pub(crate) unsafe fn forward_stw() {
+    if EXTERNAL_SHELL_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let mut reg = REGISTRY.lock().unwrap();
     for entry in reg.iter_mut() {
         // SAFETY: Only reachable shells remain in `REGISTRY` after `sweep_stw`.

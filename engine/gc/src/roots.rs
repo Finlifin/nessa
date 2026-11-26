@@ -1,7 +1,8 @@
 //! Lifetime-bound root registrations for independently owned VM states.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::NessaSlot;
 
@@ -9,12 +10,12 @@ use crate::NessaSlot;
 ///
 /// The context must remain valid for the duration of the callback. Callbacks
 /// must not register or unregister roots, because scanning holds the registry
-/// lock to keep every context alive until enumeration completes.
+/// read lock to keep every context alive until enumeration completes.
 pub type RootScanCallback = unsafe fn(*const (), &mut dyn FnMut(NessaSlot));
 
 /// Callbacks for out-of-line roots whose owner is weakly referenced.
 ///
-/// All callbacks run with mutators stopped and the registration lock held.
+/// All callbacks run with mutators stopped and the registration read lock held.
 /// `prepare` starts a collection; `trace` activates newly reachable owners and
 /// returns whether it exposed new edges. `sweep` runs only after that closure
 /// reaches a fixed point. `forward` updates retained edges in two-phase plans.
@@ -32,11 +33,13 @@ struct RootSource {
     conditional: Option<ConditionalRootCallbacks>,
 }
 
-static ROOTS: Mutex<BTreeMap<usize, RootSource>> = Mutex::new(BTreeMap::new());
+static ROOTS: RwLock<BTreeMap<usize, RootSource>> = RwLock::new(BTreeMap::new());
+static CONDITIONAL_ROOT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Removes a VM's root source before its backing state is destroyed.
 pub struct RootRegistration {
     context: usize,
+    has_conditional: bool,
 }
 
 impl RootRegistration {
@@ -74,28 +77,67 @@ impl RootRegistration {
     ) -> Self {
         let context = context as usize;
         assert_ne!(context, 0, "root context must be non-null");
+        let has_conditional = conditional.is_some();
         let previous = ROOTS
-            .lock()
+            .write()
             .unwrap()
             .insert(context, RootSource { scan, conditional });
         assert!(previous.is_none(), "root context registered twice");
-        Self { context }
+        if has_conditional {
+            CONDITIONAL_ROOT_COUNT.fetch_add(1, Ordering::Release);
+        }
+        Self {
+            context,
+            has_conditional,
+        }
     }
 }
 
 impl Drop for RootRegistration {
     fn drop(&mut self) {
-        ROOTS.lock().unwrap().remove(&self.context);
+        let removed = ROOTS.write().unwrap().remove(&self.context);
+        if self.has_conditional && removed.is_some() {
+            CONDITIONAL_ROOT_COUNT.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// Fast lock-free check for whether any registered root source defines conditional weak roots.
+#[inline]
+pub(crate) fn has_conditional_roots() -> bool {
+    CONDITIONAL_ROOT_COUNT.load(Ordering::Acquire) != 0
+}
+
+/// Snapshot currently registered root context keys for parallel work-packet dispatch.
+#[cfg(unix)]
+pub(crate) fn registered_root_keys() -> Vec<usize> {
+    ROOTS.read().unwrap().keys().copied().collect()
+}
+
+/// Scan a single registered root source under the shared registry read lock.
+///
+/// Holding the read lock guarantees that a concurrent `RootRegistration::drop`
+/// blocks on the write lock until this scan finishes.
+///
+/// # Safety
+/// All registered VM states must be stopped for the entire visit.
+#[cfg(unix)]
+pub(crate) unsafe fn scan_root_source(context: usize, visitor: &mut dyn FnMut(NessaSlot)) {
+    let roots = ROOTS.read().unwrap();
+    if let Some(source) = roots.get(&context) {
+        // SAFETY: registration ensures address/lifetime stability, the caller
+        // supplies the collection barrier, and the read lock prevents removal.
+        unsafe { (source.scan)(context as *const (), visitor) };
     }
 }
 
 /// # Safety
 /// All registered VM states must be stopped for the entire visit.
 pub(crate) unsafe fn scan_roots(visitor: &mut dyn FnMut(NessaSlot)) {
-    let roots = ROOTS.lock().unwrap();
+    let roots = ROOTS.read().unwrap();
     for (&context, source) in roots.iter() {
         // SAFETY: registration ensures address/lifetime stability, the caller
-        // supplies the collection barrier, and the lock prevents removal.
+        // supplies the collection barrier, and the read lock prevents removal.
         unsafe { (source.scan)(context as *const (), visitor) };
     }
 }
@@ -103,10 +145,13 @@ pub(crate) unsafe fn scan_roots(visitor: &mut dyn FnMut(NessaSlot)) {
 /// # Safety
 /// All registered states must remain stopped throughout these callbacks.
 pub(crate) unsafe fn prepare_conditional_roots() {
-    let roots = ROOTS.lock().unwrap();
+    if !has_conditional_roots() {
+        return;
+    }
+    let roots = ROOTS.read().unwrap();
     for (&context, source) in roots.iter() {
         if let Some(callbacks) = source.conditional {
-            // SAFETY: the registry lock preserves the stopped backing state.
+            // SAFETY: the registry read lock preserves the stopped backing state.
             unsafe { (callbacks.prepare)(context as *const ()) };
         }
     }
@@ -115,11 +160,14 @@ pub(crate) unsafe fn prepare_conditional_roots() {
 /// # Safety
 /// Called after the current transitive closure with exclusive stopped state.
 pub(crate) unsafe fn trace_conditional_roots(visitor: &mut dyn FnMut(NessaSlot)) -> bool {
-    let roots = ROOTS.lock().unwrap();
+    if !has_conditional_roots() {
+        return false;
+    }
+    let roots = ROOTS.read().unwrap();
     let mut changed = false;
     for (&context, source) in roots.iter() {
         if let Some(callbacks) = source.conditional {
-            // SAFETY: the registry lock preserves the stopped backing state.
+            // SAFETY: the registry read lock preserves the stopped backing state.
             changed |= unsafe { (callbacks.trace)(context as *const (), visitor) };
         }
     }
@@ -129,10 +177,13 @@ pub(crate) unsafe fn trace_conditional_roots(visitor: &mut dyn FnMut(NessaSlot))
 /// # Safety
 /// No conditional owner exposed new edges in the last completed closure pass.
 pub(crate) unsafe fn sweep_conditional_roots() {
-    let roots = ROOTS.lock().unwrap();
+    if !has_conditional_roots() {
+        return;
+    }
+    let roots = ROOTS.read().unwrap();
     for (&context, source) in roots.iter() {
         if let Some(callbacks) = source.conditional {
-            // SAFETY: the registry lock preserves the stopped backing state.
+            // SAFETY: the registry read lock preserves the stopped backing state.
             unsafe { (callbacks.sweep)(context as *const ()) };
         }
     }
@@ -141,10 +192,13 @@ pub(crate) unsafe fn sweep_conditional_roots() {
 /// # Safety
 /// Called in a stopped forwarding phase after unreachable owners were swept.
 pub(crate) unsafe fn forward_conditional_roots(visitor: &mut dyn FnMut(NessaSlot)) {
-    let roots = ROOTS.lock().unwrap();
+    if !has_conditional_roots() {
+        return;
+    }
+    let roots = ROOTS.read().unwrap();
     for (&context, source) in roots.iter() {
         if let Some(callbacks) = source.conditional {
-            // SAFETY: the registry lock preserves the stopped backing state.
+            // SAFETY: the registry read lock preserves the stopped backing state.
             unsafe { (callbacks.forward)(context as *const (), visitor) };
         }
     }
@@ -187,9 +241,9 @@ mod tests {
         assert_eq!(*moved[1].word, 16);
         let mut moved = moved;
         drop(moved.remove(0));
-        assert!(!ROOTS.lock().unwrap().contains_key(&first_address));
-        assert!(ROOTS.lock().unwrap().contains_key(&second_address));
+        assert!(!ROOTS.read().unwrap().contains_key(&first_address));
+        assert!(ROOTS.read().unwrap().contains_key(&second_address));
         drop(moved);
-        assert!(!ROOTS.lock().unwrap().contains_key(&second_address));
+        assert!(!ROOTS.read().unwrap().contains_key(&second_address));
     }
 }
