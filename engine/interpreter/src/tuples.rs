@@ -1,6 +1,6 @@
 //! Structural tuple checks and conversions preserve the source object's identity.
 
-use gc::{MAX_LARGE_TAGGED_WORDS, ObjectHeader};
+use gc::{MAX_LARGE_TAGGED_WORDS, ObjectHeader, ScanKind};
 use runtime::TaggedValue;
 use type_pool::{TypeId, TypeIndex, TypeKind};
 
@@ -20,74 +20,104 @@ impl Vm {
         if words > MAX_LARGE_TAGGED_WORDS {
             return Err(VmError::ObjectTooLarge);
         }
-        let fast_ty = {
-            let tp = self.type_pool_read();
-            let existing = (0..tp.len())
-                .map(|index| TypeIndex::from_raw(index as u32))
-                .find(|&index| {
-                    matches!(
-                        &tp.get(index).kind,
-                        TypeKind::Tuple { elements: found } if found.as_slice() == elements
-                    )
-                });
-            existing.and_then(|index| {
-                let info = tp.get(index);
-                if info.type_id != TypeId::ZERO || info.size != 0 || info.align != 0 {
-                    Some(index)
-                } else {
-                    None
-                }
-            })
-        };
-        let ty = match fast_ty {
+        let cached_ty = self.sync_meta_cache().tuple_types.get(elements).copied();
+        let ty = match cached_ty {
             Some(index) => index,
             None => {
-                let mut tp = self.type_pool_write();
-                let existing = (0..tp.len())
-                    .map(|index| TypeIndex::from_raw(index as u32))
-                    .find(|&index| {
-                        matches!(
-                            &tp.get(index).kind,
-                            TypeKind::Tuple { elements: found } if found.as_slice() == elements
-                        )
-                    });
-                match existing {
-                    Some(index) => {
-                        let info = tp.get(index);
-                        if info.type_id == TypeId::ZERO && info.size == 0 {
-                            let info_mut = tp.get_mut(index);
-                            info_mut.size =
-                                u32::try_from(words.saturating_mul(8)).unwrap_or(u32::MAX);
-                            info_mut.align = 8;
-                        }
-                        index
-                    }
-                    None => {
-                        let index = tp.intern_structural(TypeKind::Tuple {
-                            elements: elements.to_vec(),
+                let fast_ty = {
+                    let tp = self.type_pool_read();
+                    let existing = (0..tp.len())
+                        .map(|index| TypeIndex::from_raw(index as u32))
+                        .find(|&index| {
+                            matches!(
+                                &tp.get(index).kind,
+                                TypeKind::Tuple { elements: found } if found.as_slice() == elements
+                            )
                         });
-                        let info_mut = tp.get_mut(index);
-                        info_mut.size = u32::try_from(words.saturating_mul(8)).unwrap_or(u32::MAX);
-                        info_mut.align = 8;
-                        if let Some(input) = tp.identity_input().cloned() {
-                            tp.finalize_type_identities(input)
-                                .map_err(|_| VmError::InvalidType(index))?;
+                    existing.and_then(|index| {
+                        let info = tp.get(index);
+                        if info.type_id != TypeId::ZERO || info.size != 0 || info.align != 0 {
+                            Some(index)
+                        } else {
+                            None
                         }
-                        index
+                    })
+                };
+                let resolved = match fast_ty {
+                    Some(index) => index,
+                    None => {
+                        let mut tp = self.type_pool_write();
+                        let existing = (0..tp.len())
+                            .map(|index| TypeIndex::from_raw(index as u32))
+                            .find(|&index| {
+                                matches!(
+                                    &tp.get(index).kind,
+                                    TypeKind::Tuple { elements: found } if found.as_slice() == elements
+                                )
+                            });
+                        match existing {
+                            Some(index) => {
+                                let info = tp.get(index);
+                                if info.type_id == TypeId::ZERO && info.size == 0 {
+                                    let info_mut = tp.get_mut(index);
+                                    info_mut.size =
+                                        u32::try_from(words.saturating_mul(8)).unwrap_or(u32::MAX);
+                                    info_mut.align = 8;
+                                }
+                                index
+                            }
+                            None => {
+                                let index = tp.intern_structural(TypeKind::Tuple {
+                                    elements: elements.to_vec(),
+                                });
+                                let info_mut = tp.get_mut(index);
+                                info_mut.size =
+                                    u32::try_from(words.saturating_mul(8)).unwrap_or(u32::MAX);
+                                info_mut.align = 8;
+                                if let Some(input) = tp.identity_input().cloned() {
+                                    tp.finalize_type_identities(input)
+                                        .map_err(|_| VmError::InvalidType(index))?;
+                                }
+                                index
+                            }
+                        }
                     }
-                }
+                };
+                self.sync_meta_cache()
+                    .tuple_types
+                    .insert(elements.to_vec().into_boxed_slice(), resolved);
+                resolved
             }
+        };
+        let type_scan = self.cached_type_scan_kind(ty);
+        let scan_kind = if type_scan == ScanKind::Leaf && values.iter().all(|v| !v.is_heap()) {
+            ScanKind::Leaf
+        } else {
+            ScanKind::AllTagged
         };
         let root = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(values, |vm| {
             // SAFETY: payload length fits MAX_LARGE_TAGGED_WORDS; every element is rooted for
-            // the allocation and written before another safepoint, with no lock held.
-            let pointer = unsafe { vm.worker.heap.alloc_tagged_words(ty, words) }
-                .ok_or(VmError::OutOfMemory)?;
+            // the allocation and all `words` slots are written before another safepoint.
+            let pointer = unsafe {
+                vm.worker
+                    .heap
+                    .alloc_tagged_words_with_scan(ty, words, scan_kind, true)
+            }
+            .ok_or(VmError::OutOfMemory)?;
             let base = pointer.as_ptr().cast::<u64>();
-            for index in 0..values.len() {
-                let value = vm.worker_roots().temporary_values.borrow()[root + index];
-                write_u64_atomic(base, index, value.raw());
+            {
+                let roots = vm.worker_roots().temporary_values.borrow();
+                for index in 0..values.len() {
+                    write_u64_atomic(base, index, roots[root + index].raw());
+                }
+            }
+            if scan_kind != ScanKind::Leaf {
+                // SAFETY: if `words > 1022` allocated in LOS (mature/unlogged under StickyImmix),
+                // ensure any young tuple elements stored during init are remembered.
+                unsafe {
+                    vm.write_barrier_object(pointer.as_ptr());
+                }
             }
             // SAFETY: the tuple payload is fully initialized.
             Ok(unsafe { TaggedValue::from_heap_ptr(pointer.as_ptr()) })
@@ -147,14 +177,27 @@ impl Vm {
             if words > MAX_LARGE_TAGGED_WORDS {
                 return Err(VmError::ObjectTooLarge);
             }
+            let scan_kind = vm.cached_type_scan_kind(target);
             // SAFETY: every converted value is rooted. Reload those roots after
-            // allocation and initialize fully before another safepoint.
-            let pointer = unsafe { vm.worker.heap.alloc_tagged_words(target, words) }
-                .ok_or(VmError::OutOfMemory)?;
+            // allocation and initialize all `words` slots fully before another safepoint.
+            let pointer = unsafe {
+                vm.worker
+                    .heap
+                    .alloc_tagged_words_with_scan(target, words, scan_kind, true)
+            }
+            .ok_or(VmError::OutOfMemory)?;
             let raw_base = pointer.as_ptr().cast::<u64>();
-            for index in 0..elements.len() {
-                let element = vm.worker_roots().temporary_values.borrow()[base + index];
-                write_u64_atomic(raw_base, index, element.raw());
+            {
+                let roots = vm.worker_roots().temporary_values.borrow();
+                for index in 0..elements.len() {
+                    write_u64_atomic(raw_base, index, roots[base + index].raw());
+                }
+            }
+            if scan_kind != ScanKind::Leaf {
+                // SAFETY: if allocated in LOS (mature/unlogged under StickyImmix), log any young refs.
+                unsafe {
+                    vm.write_barrier_object(pointer.as_ptr());
+                }
             }
             // SAFETY: complete initialized managed allocation, no further safepoint.
             Ok(unsafe { TaggedValue::from_heap_ptr(pointer.as_ptr()) })

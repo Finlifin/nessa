@@ -1,12 +1,95 @@
 //! Checked runtime type predicates and explicit conversions.
 
-use gc::ObjectHeader;
+use gc::{MAX_LARGE_TAGGED_WORDS, ObjectHeader, ScanKind};
 use nsbc::Instruction;
 use runtime::{Number, TaggedValue, TaskId};
-use type_pool::{Intrinsic, TypeIndex, TypeKind};
+use type_pool::{Intrinsic, TypeIndex, TypeKind, TypePool};
 
 use crate::collections::write_u64_atomic;
-use crate::{DispatchResult, Vm, VmError, a_fields};
+use crate::{CachedNewObjectMeta, DispatchResult, Vm, VmError, a_fields};
+
+/// Returns `true` ONLY when every possible runtime value of `ty` is mathematically
+/// guaranteed to be an inline non-heap immediate (`TaggedValue::is_heap() == false`).
+///
+/// NEVER returns `true` for `i64`/`u64`/`isize`/`usize`/`f64`/`f32`/`i128`/`u128`,
+/// because out-of-57-bit integers, subnormals, and 128-bit values box onto the GC heap.
+pub(crate) fn is_type_strictly_leaf(tp: &TypePool, ty: TypeIndex, depth: usize) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    let Some(canon) = tp.canonical_type(ty) else {
+        return false;
+    };
+    match &tp.get(canon).kind {
+        TypeKind::Intrinsic(intr) => matches!(
+            intr,
+            Intrinsic::Bool
+                | Intrinsic::Char
+                | Intrinsic::Unit
+                | Intrinsic::NoReturn
+                | Intrinsic::Type
+                | Intrinsic::U8
+                | Intrinsic::U16
+                | Intrinsic::U32
+                | Intrinsic::I8
+                | Intrinsic::I16
+                | Intrinsic::I32
+        ),
+        TypeKind::Enum { variants, .. } => variants.iter().all(|v| v.fields.is_empty()),
+        TypeKind::Optional { inner } | TypeKind::EffectQualified { inner, .. } => {
+            is_type_strictly_leaf(tp, *inner, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn compute_aggregate_scan_kind(tp: &TypePool, canon_ty: TypeIndex) -> ScanKind {
+    match &tp.get(canon_ty).kind {
+        TypeKind::Struct { fields, .. } => {
+            if tp.is_reserved_collection_role(canon_ty) {
+                return match tp.checked_collection_role(canon_ty) {
+                    Ok(Some(type_pool::CollectionRole::List | type_pool::CollectionRole::Map)) => {
+                        ScanKind::Slot2Only
+                    }
+                    Ok(Some(type_pool::CollectionRole::Bytes)) => ScanKind::Slot3Only,
+                    Ok(Some(type_pool::CollectionRole::MapBuffer)) => ScanKind::MapBuffer,
+                    _ => ScanKind::AllTagged,
+                };
+            }
+            if fields.iter().all(|f| is_type_strictly_leaf(tp, f.ty, 0)) {
+                ScanKind::Leaf
+            } else {
+                ScanKind::AllTagged
+            }
+        }
+        TypeKind::Tuple { elements } => {
+            if elements.iter().all(|&t| is_type_strictly_leaf(tp, t, 0)) {
+                ScanKind::Leaf
+            } else {
+                ScanKind::AllTagged
+            }
+        }
+        TypeKind::Newtype { inner, .. } => {
+            if is_type_strictly_leaf(tp, *inner, 0) {
+                ScanKind::Leaf
+            } else {
+                ScanKind::AllTagged
+            }
+        }
+        TypeKind::Future { .. } => ScanKind::Leaf,
+        TypeKind::Enum { variants, .. } => {
+            if variants
+                .iter()
+                .all(|v| v.fields.iter().all(|f| is_type_strictly_leaf(tp, f.ty, 0)))
+            {
+                ScanKind::Leaf
+            } else {
+                ScanKind::SkipFirstWord
+            }
+        }
+        _ => ScanKind::AllTagged,
+    }
+}
 
 impl Vm {
     fn closure_type(&self, payload: *const u8, words: usize) -> Result<Option<TypeIndex>, VmError> {
@@ -198,6 +281,176 @@ impl Vm {
             cache.heap_type_meta[raw] = Some(meta);
         }
         Ok(meta)
+    }
+
+    /// Cached O(1) `ScanKind` lookup for a canonical heap `TypeIndex`.
+    #[inline]
+    pub(crate) fn cached_type_scan_kind(&self, canon_ty: TypeIndex) -> ScanKind {
+        let raw = canon_ty.as_u32() as usize;
+        if let Some(Some(kind)) = self.sync_meta_cache().type_scan_kinds.get(raw).copied() {
+            return kind;
+        }
+        let kind = {
+            let tp = self.type_pool_read();
+            compute_aggregate_scan_kind(&tp, canon_ty)
+        };
+        if raw < 1_048_576 {
+            let mut cache = self.sync_meta_cache();
+            if cache.type_scan_kinds.len() <= raw {
+                cache.type_scan_kinds.resize(raw + 1, None);
+            }
+            cache.type_scan_kinds[raw] = Some(kind);
+        }
+        kind
+    }
+
+    /// Cached O(1) lookup for `Opcode::NewObject` (canonical type, payload words, and `ScanKind`),
+    /// avoiding `type_pool_read()` locking on every struct/tuple/newtype allocation.
+    #[inline]
+    pub(crate) fn cached_new_object_meta(&self, raw_ty: TypeIndex) -> CachedNewObjectMeta {
+        let raw = raw_ty.as_u32() as usize;
+        if let Some(Some(meta)) = self.sync_meta_cache().new_object_meta.get(raw).copied() {
+            return meta;
+        }
+        let meta = {
+            let tp = self.type_pool_read();
+            match tp.canonical_type(raw_ty) {
+                None => CachedNewObjectMeta::TypeError,
+                Some(canon_ty) => {
+                    if tp.is_reserved_collection_role(canon_ty) {
+                        CachedNewObjectMeta::TypeError
+                    } else {
+                        let words = match &tp.get(canon_ty).kind {
+                            TypeKind::Struct { fields, .. } => Some(fields.len()),
+                            TypeKind::Tuple { elements } => Some(elements.len()),
+                            TypeKind::Newtype { .. } => Some(1),
+                            _ => None,
+                        };
+                        match words {
+                            None => CachedNewObjectMeta::TypeError,
+                            Some(w) if w > MAX_LARGE_TAGGED_WORDS => {
+                                CachedNewObjectMeta::ObjectTooLarge
+                            }
+                            Some(words) => {
+                                let scan_kind = compute_aggregate_scan_kind(&tp, canon_ty);
+                                CachedNewObjectMeta::Ready {
+                                    canon_ty,
+                                    words,
+                                    scan_kind,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if raw < 1_048_576 {
+            let mut cache = self.sync_meta_cache();
+            if cache.new_object_meta.len() <= raw {
+                cache.new_object_meta.resize(raw + 1, None);
+            }
+            cache.new_object_meta[raw] = Some(meta);
+        }
+        meta
+    }
+
+    /// Check whether all field types in `types` are strictly guaranteed non-heap immediates.
+    pub(crate) fn all_types_strictly_leaf(&self, types: &[TypeIndex]) -> bool {
+        let tp = self.type_pool_read();
+        types.iter().all(|&ty| is_type_strictly_leaf(&tp, ty, 0))
+    }
+
+    /// Non-allocating fast check matching `assert_value_type` for exact/immediate/nominal cases.
+    ///
+    /// Returns `Some(Ok(value))` when `value` already satisfies `target` with zero heap
+    /// allocation, `Some(Err(e))` on immediate error, or `None` when the full allocating
+    /// `assert_value_type` path is required.
+    #[inline]
+    pub(crate) fn try_assert_value_type_no_alloc(
+        &self,
+        value: TaggedValue,
+        target: TypeIndex,
+    ) -> Option<Result<TaggedValue, VmError>> {
+        self.try_assert_value_type_no_alloc_depth(value, target, 0)
+    }
+
+    fn try_assert_value_type_no_alloc_depth(
+        &self,
+        value: TaggedValue,
+        target: TypeIndex,
+        depth: usize,
+    ) -> Option<Result<TaggedValue, VmError>> {
+        if depth >= crate::error_values::MAX_VALUE_DEPTH {
+            return Some(Err(VmError::TypeError));
+        }
+        let canonical = match self.canonical_type(target) {
+            Ok(ty) => ty,
+            Err(err) => return Some(Err(err)),
+        };
+        if Self::value_is_exact_intrinsic_fast(value, canonical) {
+            return Some(Ok(value));
+        }
+        match self.cached_type_op_kind(canonical) {
+            crate::CachedTypeOpKind::Any
+                if !value.is_heap() && value.as_enum().is_none() && value.as_type().is_none() =>
+            {
+                if value.fast_scalar_intrinsic().is_some() || value.is_null() {
+                    return Some(Ok(value));
+                }
+            }
+            crate::CachedTypeOpKind::PlainStruct { expected_words } => {
+                if let Some(ptr) = value.as_heap_ptr() {
+                    // SAFETY: caller holds mutator operation and `value` is rooted.
+                    let header = unsafe { ObjectHeader::from_payload_ptr(ptr) };
+                    if header.is_ordinary() && header.payload_words() == expected_words as usize {
+                        let same = if header.type_index == canonical {
+                            true
+                        } else {
+                            match self.canonical_type(header.type_index) {
+                                Ok(h) => h == canonical,
+                                Err(err) => return Some(Err(err)),
+                            }
+                        };
+                        if same {
+                            return Some(Ok(value));
+                        }
+                    }
+                }
+            }
+            crate::CachedTypeOpKind::Collection3Word => {
+                if let Some(ptr) = value.as_heap_ptr() {
+                    // SAFETY: caller holds mutator operation and `value` is rooted.
+                    let header = unsafe { ObjectHeader::from_payload_ptr(ptr) };
+                    if header.is_ordinary() && header.payload_words() == 3 {
+                        let same = if header.type_index == canonical {
+                            true
+                        } else {
+                            match self.canonical_type(header.type_index) {
+                                Ok(h) => h == canonical,
+                                Err(err) => return Some(Err(err)),
+                            }
+                        };
+                        if same {
+                            return Some(Ok(value));
+                        }
+                    }
+                }
+            }
+            crate::CachedTypeOpKind::Optional(inner) => {
+                if value.is_null() {
+                    return match self.canonical_type(inner) {
+                        Ok(_) => Some(Ok(value)),
+                        Err(err) => Some(Err(err)),
+                    };
+                }
+                return self.try_assert_value_type_no_alloc_depth(value, inner, depth + 1);
+            }
+            crate::CachedTypeOpKind::EffectQualified(inner) => {
+                return self.try_assert_value_type_no_alloc_depth(value, inner, depth + 1);
+            }
+            _ => {}
+        }
+        None
     }
 
     /// Only called with rooted VM values inside the execution operation.
@@ -703,10 +956,15 @@ impl Vm {
                     let inner_val = vm.assert_value_type_depth(value, inner, depth + 1)?;
                     let inner_root = vm.worker_roots().temporary_values.borrow().len();
                     vm.with_temporary_roots(&[inner_val], |vm| {
+                        let scan_kind = vm.cached_type_scan_kind(target);
                         // SAFETY: execution operation is active and inner_val is rooted in
-                        // temporary_values across alloc_object. Payload is initialized before return.
-                        let ptr = unsafe { vm.worker.heap.alloc_object(target, 1) }
-                            .ok_or(VmError::OutOfMemory)?;
+                        // temporary_values across allocation. Single payload word is overwritten below.
+                        let ptr = unsafe {
+                            vm.worker
+                                .heap
+                                .alloc_object_with_scan_uninit(target, 1, scan_kind)
+                        }
+                        .ok_or(VmError::OutOfMemory)?;
                         let rooted_inner = vm.worker_roots().temporary_values.borrow()[inner_root];
                         write_u64_atomic(ptr.as_ptr().cast::<u64>(), 0, rooted_inner.raw());
                         // SAFETY: `ptr` points to a fresh, fully initialized 1-word heap object.
@@ -749,9 +1007,13 @@ impl Vm {
             _ => return Err(VmError::TypeError),
         };
         // SAFETY: the execution operation is active and number is an owned
-        // scalar. Initialize and publish without a second allocation/safepoint.
-        let payload = unsafe { self.worker.heap.alloc_object(kind.type_index(), 1) }
-            .ok_or(VmError::OutOfMemory)?;
+        // scalar. Boxed scalars are pure `ScanKind::Leaf` and overwritten below.
+        let payload = unsafe {
+            self.worker
+                .heap
+                .alloc_object_with_scan_uninit(kind.type_index(), 1, ScanKind::Leaf)
+        }
+        .ok_or(VmError::OutOfMemory)?;
         unsafe {
             payload.as_ptr().cast::<u64>().write(bits);
             Ok(TaggedValue::from_heap_ptr(payload.as_ptr()))
@@ -1143,5 +1405,112 @@ mod tests {
         ));
         vm.install_type_pool(type_pool::TypePool::with_intrinsics());
         assert!(vm.worker.type_query_scope.is_none());
+    }
+
+    #[test]
+    fn scan_kind_marks_strictly_leaf_aggregates_and_never_64bit_numerics() {
+        let mut vm = crate::tests::make_vm();
+        let opt_i32 = vm.type_pool_write().intern_structural(TypeKind::Optional {
+            inner: Intrinsic::I32.type_index(),
+        });
+        let nullary_enum = vm.type_pool_write().register(type_pool::TypeInfo {
+            kind: TypeKind::Enum {
+                name: str_interner::intern("Color"),
+                variants: vec![
+                    type_pool::VariantInfo {
+                        name: str_interner::intern("red"),
+                        tag: 0,
+                        fields: vec![],
+                    },
+                    type_pool::VariantInfo {
+                        name: str_interner::intern("blue"),
+                        tag: 1,
+                        fields: vec![],
+                    },
+                ],
+            },
+            type_id: type_pool::TypeId(700, 1),
+            size: 8,
+            align: 8,
+        });
+        let leaf_struct = vm.type_pool_write().register(type_pool::TypeInfo {
+            kind: TypeKind::Struct {
+                name: str_interner::intern("Leaf"),
+                fields: vec![
+                    type_pool::FieldInfo {
+                        name: str_interner::intern("a"),
+                        ty: Intrinsic::Bool.type_index(),
+                        offset: 0,
+                        has_default: false,
+                    },
+                    type_pool::FieldInfo {
+                        name: str_interner::intern("b"),
+                        ty: Intrinsic::I32.type_index(),
+                        offset: 8,
+                        has_default: false,
+                    },
+                    type_pool::FieldInfo {
+                        name: str_interner::intern("c"),
+                        ty: opt_i32,
+                        offset: 16,
+                        has_default: false,
+                    },
+                    type_pool::FieldInfo {
+                        name: str_interner::intern("d"),
+                        ty: nullary_enum,
+                        offset: 24,
+                        has_default: false,
+                    },
+                ],
+            },
+            type_id: type_pool::TypeId(700, 2),
+            size: 32,
+            align: 8,
+        });
+        assert_eq!(vm.cached_type_scan_kind(leaf_struct), ScanKind::Leaf);
+
+        // 64-bit/128-bit numeric fields can box onto the heap and MUST NEVER be marked Leaf!
+        for intr in [
+            Intrinsic::I64,
+            Intrinsic::U64,
+            Intrinsic::Isize,
+            Intrinsic::Usize,
+            Intrinsic::F64,
+            Intrinsic::I128,
+            Intrinsic::U128,
+            Intrinsic::Str,
+            Intrinsic::Any,
+        ] {
+            let tuple_ty = vm.type_pool_write().intern_structural(TypeKind::Tuple {
+                elements: vec![Intrinsic::Bool.type_index(), intr.type_index()],
+            });
+            assert_eq!(
+                vm.cached_type_scan_kind(tuple_ty),
+                ScanKind::AllTagged,
+                "intrinsic {intr:?} must not be marked ScanKind::Leaf"
+            );
+        }
+
+        // Verify runtime header ScanKind stamping on List, Map, Bytes, Future, and MapBuffer.
+        let list = vm.new_list(4).unwrap();
+        let list_hdr = unsafe { ObjectHeader::from_payload_ptr(list.as_heap_ptr().unwrap()) };
+        assert_eq!(list_hdr.scan_kind(), ScanKind::Slot2Only);
+
+        let map = vm.new_map(4).unwrap();
+        let map_hdr = unsafe { ObjectHeader::from_payload_ptr(map.as_heap_ptr().unwrap()) };
+        assert_eq!(map_hdr.scan_kind(), ScanKind::Slot2Only);
+        let map_layout = vm.map_layout_unlocked(map).unwrap();
+        let map_buf_hdr = unsafe { ObjectHeader::from_payload_ptr(map_layout.buffer.cast::<u8>()) };
+        assert_eq!(map_buf_hdr.scan_kind(), ScanKind::MapBuffer);
+
+        let bytes = vm.new_bytes_with_len(8, 0).unwrap();
+        let bytes_hdr = unsafe { ObjectHeader::from_payload_ptr(bytes.as_heap_ptr().unwrap()) };
+        assert_eq!(bytes_hdr.scan_kind(), ScanKind::Slot3Only);
+
+        let fut = vm
+            .alloc_future_wrapper(Intrinsic::I64.type_index(), 1)
+            .unwrap();
+        let fut_hdr = unsafe { ObjectHeader::from_payload_ptr(fut.as_heap_ptr().unwrap()) };
+        assert_eq!(fut_hdr.scan_kind(), ScanKind::Leaf);
     }
 }

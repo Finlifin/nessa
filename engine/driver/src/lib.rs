@@ -29,6 +29,7 @@ mod standard_library;
 pub use diagnostic::Diagnostic;
 pub use execution::{ArtifactLoadError, install_artifact, install_validated_artifact};
 pub use initialization::{EngineConfig, JitConfig, JitMode, JitStats};
+pub use interpreter::dump_stats_json_if_configured as dump_gc_stats_json_if_configured;
 pub use nir::OptLevel;
 pub use wasm::{
     WasmCompileError, WasmCompileOptions, WasmTarget, inspect_wasm_bytes, validate_wasm_bytes,

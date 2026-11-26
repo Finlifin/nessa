@@ -158,7 +158,7 @@ pub struct BuiltinCtx<'vm> {
     pub(crate) outcome: BuiltinOutcome,
     root_base: usize,
     pin_base: usize,
-    context_id: u64,
+    context_id: Cell<u64>,
     dirty_roots: Cell<bool>,
 }
 
@@ -190,37 +190,46 @@ impl<'vm> BuiltinCtx<'vm> {
             outcome: BuiltinOutcome::Continue,
             root_base,
             pin_base,
-            context_id: NEXT_BUILTIN_CTX_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            context_id: Cell::new(0),
             dirty_roots: Cell::new(false),
         }
     }
 
-    fn require_rooted_value(&self, value: TaggedValue) -> Result<(), VmError> {
-        if value.is_heap()
-            && !self
-                .vm
-                .worker_roots()
-                .temporary_values
-                .borrow()
-                .contains(&value)
-        {
-            return Err(VmError::TypeError);
+    #[inline]
+    fn ensure_context_id(&self) -> u64 {
+        let id = self.context_id.get();
+        if id != 0 {
+            id
+        } else {
+            let fresh = NEXT_BUILTIN_CTX_ID.fetch_add(1, AtomicOrdering::Relaxed);
+            self.context_id.set(fresh);
+            fresh
         }
-        Ok(())
     }
 
+    #[inline]
+    fn require_rooted_value(&self, value: TaggedValue) -> Result<(), VmError> {
+        if !value.is_heap() {
+            return Ok(());
+        }
+        let roots = self.vm.worker_roots().temporary_values.borrow();
+        // Fast path: most rooted values live in the current builtin's suffix `[root_base..]`.
+        if roots[self.root_base..].iter().rev().any(|&v| v == value)
+            || roots[..self.root_base].iter().rev().any(|&v| v == value)
+        {
+            Ok(())
+        } else {
+            Err(VmError::TypeError)
+        }
+    }
+
+    #[inline]
     fn retain_collection_result(&self, value: TaggedValue) -> TaggedValue {
         if value.is_heap() {
             self.dirty_roots.set(true);
             let wr = self.vm.worker_roots();
-            let mut roots = wr.temporary_values.borrow_mut();
-            if !roots.contains(&value) {
-                roots.push(value);
-            }
-            let mut pins = wr.native_pins.borrow_mut();
-            if !pins.contains(&value) {
-                pins.push(value);
-            }
+            wr.temporary_values.borrow_mut().push(value);
+            wr.native_pins.borrow_mut().push(value);
         }
         value
     }
@@ -663,6 +672,408 @@ impl<'vm> BuiltinCtx<'vm> {
         self.vm.map_contains(map, key)
     }
 
+    // -----------------------------------------------------------------------
+    // Zero-pinning direct-argument List & Map operations
+    //
+    // Arguments remain rooted in `task.registers[0..arg_count]` (movable roots)
+    // across the entire VM operation, avoiding `native_pins` pinning and
+    // `temporary_values` membership scans while preserving full moving-GC safety.
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    pub fn list_len_arg(&self, list_arg: u8) -> Result<usize, VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        self.vm.list_len(list)
+    }
+
+    #[inline]
+    pub fn list_get_to_return(&mut self, list_arg: u8, index_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let index = self.argument_snapshot(index_arg)?;
+        let value = self.vm.list_get(list, index)?;
+        self.write_return(value);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn list_set_args(
+        &mut self,
+        list_arg: u8,
+        index_arg: u8,
+        value_arg: u8,
+    ) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let index = self.argument_snapshot(index_arg)?;
+        let value = self.argument_snapshot(value_arg)?;
+        self.vm.list_set(list, index, value)
+    }
+
+    #[inline]
+    pub fn list_push_args(&mut self, list_arg: u8, value_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.argument_snapshot(value_arg)?;
+        self.vm.list_push(list, value)
+    }
+
+    #[inline]
+    pub fn list_pop_to_return(&mut self, list_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.vm.list_pop(list)?;
+        self.write_return(value);
+        Ok(())
+    }
+
+    pub fn list_windows_args(&mut self, list_arg: u8, size_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let size = self.argument_snapshot(size_arg)?;
+        let value = self.vm.list_windows(list, size)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_chunks_args(&mut self, list_arg: u8, size_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let size = self.argument_snapshot(size_arg)?;
+        let value = self.vm.list_chunks(list, size)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_chunks_exact_args(&mut self, list_arg: u8, size_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let size = self.argument_snapshot(size_arg)?;
+        let value = self.vm.list_chunks_exact(list, size)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_rchunks_args(&mut self, list_arg: u8, size_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let size = self.argument_snapshot(size_arg)?;
+        let value = self.vm.list_rchunks(list, size)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_rchunks_exact_args(&mut self, list_arg: u8, size_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let size = self.argument_snapshot(size_arg)?;
+        let value = self.vm.list_rchunks_exact(list, size)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_chunks_remainder_args(
+        &mut self,
+        list_arg: u8,
+        size_arg: u8,
+    ) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let size = self.argument_snapshot(size_arg)?;
+        let value = self.vm.list_chunks_remainder(list, size)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_rchunks_remainder_args(
+        &mut self,
+        list_arg: u8,
+        size_arg: u8,
+    ) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let size = self.argument_snapshot(size_arg)?;
+        let value = self.vm.list_rchunks_remainder(list, size)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_split_at_args(&mut self, list_arg: u8, index_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let index = self.argument_snapshot(index_arg)?;
+        let value = self.vm.list_split_at(list, index)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_rotate_left_args(&mut self, list_arg: u8, distance_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let distance = self.argument_snapshot(distance_arg)?;
+        let value = self.vm.list_rotate_left(list, distance)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_rotate_right_args(
+        &mut self,
+        list_arg: u8,
+        distance_arg: u8,
+    ) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let distance = self.argument_snapshot(distance_arg)?;
+        let value = self.vm.list_rotate_right(list, distance)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_repeat_arg(&mut self, list_arg: u8, count: usize) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.vm.list_repeat(list, count)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_truncate_args(&mut self, list_arg: u8, len_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let len = self.argument_snapshot(len_arg)?;
+        self.vm.list_truncate(list, len)
+    }
+
+    pub fn list_fill_args(&mut self, list_arg: u8, value_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.argument_snapshot(value_arg)?;
+        self.vm.list_fill(list, value)
+    }
+
+    pub fn list_swap_remove_to_return(
+        &mut self,
+        list_arg: u8,
+        index_arg: u8,
+    ) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let index = self.argument_snapshot(index_arg)?;
+        let value = self.vm.list_swap_remove(list, index)?;
+        self.write_return(value);
+        Ok(())
+    }
+
+    pub fn list_split_off_args(&mut self, list_arg: u8, index_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let index = self.argument_snapshot(index_arg)?;
+        let value = self.vm.list_split_off(list, index)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_resize_args(
+        &mut self,
+        list_arg: u8,
+        len_arg: u8,
+        value_arg: u8,
+    ) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let len = self.argument_snapshot(len_arg)?;
+        let value = self.argument_snapshot(value_arg)?;
+        self.vm.list_resize(list, len, value)
+    }
+
+    pub fn list_copy_arg(&mut self, list_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.vm.list_copy(list)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_reverse_arg(&mut self, list_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.vm.list_reverse(list)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_concat_args(&mut self, left_arg: u8, right_arg: u8) -> Result<(), VmError> {
+        let left = self.argument_snapshot(left_arg)?;
+        let right = self.argument_snapshot(right_arg)?;
+        let value = self.vm.list_concat(left, right)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_swap_args(
+        &mut self,
+        list_arg: u8,
+        left_arg: u8,
+        right_arg: u8,
+    ) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let left = self.argument_snapshot(left_arg)?;
+        let right = self.argument_snapshot(right_arg)?;
+        self.vm.list_swap(list, left, right)
+    }
+
+    pub fn list_clear_arg(&mut self, list_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        self.vm.list_clear(list)
+    }
+
+    pub fn list_insert_args(
+        &mut self,
+        list_arg: u8,
+        index_arg: u8,
+        value_arg: u8,
+    ) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let index = self.argument_snapshot(index_arg)?;
+        let value = self.argument_snapshot(value_arg)?;
+        self.vm.list_insert(list, index, value)
+    }
+
+    pub fn list_remove_to_return(&mut self, list_arg: u8, index_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let index = self.argument_snapshot(index_arg)?;
+        let value = self.vm.list_remove(list, index)?;
+        self.write_return(value);
+        Ok(())
+    }
+
+    pub fn list_take_args(&mut self, list_arg: u8, count_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let count = self.argument_snapshot(count_arg)?;
+        let value = self.vm.list_take(list, count)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_drop_args(&mut self, list_arg: u8, count_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let count = self.argument_snapshot(count_arg)?;
+        let value = self.vm.list_drop(list, count)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_first_to_return(&mut self, list_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.vm.list_first(list)?;
+        self.write_return(value);
+        Ok(())
+    }
+
+    pub fn list_last_to_return(&mut self, list_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.vm.list_last(list)?;
+        self.write_return(value);
+        Ok(())
+    }
+
+    pub fn list_append_args(&mut self, list_arg: u8, other_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let other = self.argument_snapshot(other_arg)?;
+        self.vm.list_append(list, other)
+    }
+
+    pub fn list_join_args(&mut self, list_arg: u8, sep_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let separator = self.argument_snapshot(sep_arg)?;
+        let joined = self.vm.list_join(list, separator)?;
+        self.return_string(&joined)
+    }
+
+    pub fn list_enumerate_arg(&mut self, list_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.vm.list_enumerate(list)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_flatten_arg(&mut self, list_arg: u8) -> Result<(), VmError> {
+        let list = self.argument_snapshot(list_arg)?;
+        let value = self.vm.list_flatten(list)?;
+        self.return_fresh_list(value)
+    }
+
+    pub fn list_zip_args(&mut self, left_arg: u8, right_arg: u8) -> Result<(), VmError> {
+        let left = self.argument_snapshot(left_arg)?;
+        let right = self.argument_snapshot(right_arg)?;
+        let value = self.vm.list_zip(left, right)?;
+        self.return_fresh_list(value)
+    }
+
+    #[inline]
+    pub fn map_len_arg(&self, map_arg: u8) -> Result<usize, VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        self.vm.map_len(map)
+    }
+
+    #[inline]
+    pub fn map_get_to_return(&mut self, map_arg: u8, key_arg: u8) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let key = self.argument_snapshot(key_arg)?;
+        let value = self.vm.map_get(map, key)?;
+        self.write_return(value);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn map_set_args(&mut self, map_arg: u8, key_arg: u8, value_arg: u8) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let key = self.argument_snapshot(key_arg)?;
+        let value = self.argument_snapshot(value_arg)?;
+        self.vm.map_set(map, key, value)
+    }
+
+    #[inline]
+    pub fn map_remove_to_return(&mut self, map_arg: u8, key_arg: u8) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let key = self.argument_snapshot(key_arg)?;
+        let value = self.vm.map_remove(map, key)?;
+        self.write_return(value);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn map_contains_args(&self, map_arg: u8, key_arg: u8) -> Result<bool, VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let key = self.argument_snapshot(key_arg)?;
+        self.vm.map_contains(map, key)
+    }
+
+    pub fn return_map_keys_arg(&mut self, map_arg: u8) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let keys = self.vm.map_keys(map)?;
+        self.write_return(keys);
+        Ok(())
+    }
+
+    pub fn return_map_values_arg(&mut self, map_arg: u8) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let values = self.vm.map_values(map)?;
+        self.write_return(values);
+        Ok(())
+    }
+
+    pub fn return_map_entries_arg(&mut self, map_arg: u8) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let entries = self.vm.map_entries(map)?;
+        self.write_return(entries);
+        Ok(())
+    }
+
+    pub fn map_clear_arg(&mut self, map_arg: u8) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        self.vm.map_clear(map)
+    }
+
+    pub fn map_merge_args(&mut self, map_arg: u8, other_arg: u8) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let other = self.argument_snapshot(other_arg)?;
+        self.vm.map_merge(map, other)
+    }
+
+    pub fn map_get_or_insert_to_return(
+        &mut self,
+        map_arg: u8,
+        key_arg: u8,
+        value_arg: u8,
+    ) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let key = self.argument_snapshot(key_arg)?;
+        let value = self.argument_snapshot(value_arg)?;
+        let stored = self.vm.map_get_or_insert(map, key, value)?;
+        self.write_return(stored);
+        Ok(())
+    }
+
+    pub fn map_insert_absent_args(
+        &mut self,
+        map_arg: u8,
+        key_arg: u8,
+        value_arg: u8,
+    ) -> Result<bool, VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let key = self.argument_snapshot(key_arg)?;
+        let value = self.argument_snapshot(value_arg)?;
+        self.vm.map_insert_absent(map, key, value)
+    }
+
+    pub fn map_copy_arg(&mut self, map_arg: u8) -> Result<(), VmError> {
+        let map = self.argument_snapshot(map_arg)?;
+        let copy = self.vm.map_copy(map)?;
+        self.write_return(copy);
+        Ok(())
+    }
+
     pub fn arg_count(&self) -> u8 {
         self.arg_count
     }
@@ -713,7 +1124,7 @@ impl<'vm> BuiltinCtx<'vm> {
         let index = roots.len();
         roots.push(value);
         Ok(BuiltinRoot {
-            context_id: self.context_id,
+            context_id: self.ensure_context_id(),
             index,
         })
     }
@@ -721,7 +1132,8 @@ impl<'vm> BuiltinCtx<'vm> {
     /// Snapshot a movable root for immediate inspection. Do not reuse the
     /// returned heap address across allocation or collection; reload the handle.
     pub fn load_rooted(&self, root: &BuiltinRoot) -> Result<TaggedValue, VmError> {
-        if root.context_id != self.context_id || root.index < self.root_base {
+        let ctx_id = self.context_id.get();
+        if ctx_id == 0 || root.context_id != ctx_id || root.index < self.root_base {
             return Err(VmError::TypeError);
         }
         self.vm
@@ -894,16 +1306,7 @@ impl<'vm> BuiltinCtx<'vm> {
     }
 
     pub fn set_return(&mut self, val: TaggedValue) -> Result<(), VmError> {
-        if val.is_heap()
-            && !self
-                .vm
-                .worker_roots()
-                .temporary_values
-                .borrow()
-                .contains(&val)
-        {
-            return Err(VmError::TypeError);
-        }
+        self.require_rooted_value(val)?;
         self.write_return(val);
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! String-keyed maps retain identity while replacing a managed tagged bucket buffer.
 
-use gc::{MAX_LARGE_TAGGED_WORDS, ObjectHeader, heap_string_bytes};
+use gc::{MAX_LARGE_TAGGED_WORDS, ObjectHeader, ScanKind, heap_string_bytes};
 use runtime::TaggedValue;
 use type_pool::CollectionRole;
 
@@ -260,12 +260,19 @@ impl Vm {
         }
         let words = capacity.checked_mul(4).ok_or(VmError::ObjectTooLarge)?;
         let ty = self
-            .type_pool_read()
-            .map_buffer_type()
+            .cached_map_roles()
+            .map(|(_, bt)| bt)
+            .or_else(|| self.type_pool_read().map_buffer_type())
             .ok_or(VmError::TypeError)?;
-        // SAFETY: mutator owns this allocation with no lock held across `alloc_tagged_words`.
-        let pointer = unsafe { self.worker.heap.alloc_tagged_words(ty, words) }
-            .ok_or(VmError::OutOfMemory)?;
+        // SAFETY: mutator owns this allocation with no lock held; `ScanKind::MapBuffer`
+        // scans only bucket words `i + 2` (key) and `i + 3` (value), and all `words` are
+        // overwritten immediately below.
+        let pointer = unsafe {
+            self.worker
+                .heap
+                .alloc_tagged_words_with_scan(ty, words, ScanKind::MapBuffer, true)
+        }
+        .ok_or(VmError::OutOfMemory)?;
         let base = pointer.as_ptr().cast::<u64>();
         for bucket in 0..capacity {
             let slot = bucket * 4;
@@ -289,36 +296,45 @@ impl Vm {
                 .checked_next_power_of_two()
                 .ok_or(VmError::ObjectTooLarge)?
         };
-        let ty = {
-            let tp = self.type_pool_read();
-            let map_ty = tp.map_type().ok_or(VmError::TypeError)?;
-            tp.map_buffer_type().ok_or(VmError::TypeError)?;
-            map_ty
-        };
-        // SAFETY: initialize the empty wrapper before any further allocation.
-        let pointer =
-            unsafe { self.worker.heap.alloc_object(ty, 3) }.ok_or(VmError::OutOfMemory)?;
-        let wrapper = pointer.as_ptr().cast::<u64>();
-        write_u64_atomic(wrapper, 0, TaggedValue::from_u64(0).raw());
-        write_u64_atomic(wrapper, 1, TaggedValue::from_u64(0).raw());
-        write_u64_atomic(wrapper, 2, TaggedValue::NULL.raw());
-        // SAFETY: wrapper is live, aligned and initialized.
-        let value = unsafe { TaggedValue::from_heap_ptr(pointer.as_ptr()) };
-        let root = self.worker_roots().temporary_values.borrow().len();
-        self.with_temporary_roots(&[value], |vm| {
-            if capacity != 0 {
-                let buffer = vm.map_buffer(capacity)?;
-                vm.worker_roots().temporary_values.borrow_mut().push(buffer);
-                let value = vm.worker_roots().temporary_values.borrow()[root];
-                let layout = vm.map_layout_unlocked(value)?;
-                write_u64_atomic(
-                    layout.wrapper,
-                    1,
-                    TaggedValue::from_u64(capacity as u64).raw(),
-                );
-                write_u64_atomic(layout.wrapper, 2, buffer.raw());
+        let ty = self
+            .cached_map_roles()
+            .map(|(mt, _)| mt)
+            .ok_or(VmError::TypeError)?;
+        if capacity == 0 {
+            // SAFETY: 3-word wrapper is always nursery-allocated and overwritten below;
+            // only slot 2 holds the managed `MapBuffer` reference (`ScanKind::Slot2Only`).
+            let pointer = unsafe {
+                self.worker
+                    .heap
+                    .alloc_object_with_scan_uninit(ty, 3, ScanKind::Slot2Only)
             }
-            Ok(vm.worker_roots().temporary_values.borrow()[root])
+            .ok_or(VmError::OutOfMemory)?;
+            let wrapper = pointer.as_ptr().cast::<u64>();
+            write_u64_atomic(wrapper, 0, TaggedValue::from_u64(0).raw());
+            write_u64_atomic(wrapper, 1, TaggedValue::from_u64(0).raw());
+            write_u64_atomic(wrapper, 2, TaggedValue::NULL.raw());
+            // SAFETY: wrapper is live, aligned, and initialized.
+            return Ok(unsafe { TaggedValue::from_heap_ptr(pointer.as_ptr()) });
+        }
+        // Allocate buffer BEFORE wrapper so wrapper is always fresh in the nursery when
+        // storing `buffer` into `wrapper[2]` (generational GC cannot promote wrapper first).
+        let buffer = self.map_buffer(capacity)?;
+        let root = self.worker_roots().temporary_values.borrow().len();
+        self.with_temporary_roots(&[buffer], |vm| {
+            // SAFETY: `buffer` is rooted across wrapper allocation; all 3 words are overwritten.
+            let pointer = unsafe {
+                vm.worker
+                    .heap
+                    .alloc_object_with_scan_uninit(ty, 3, ScanKind::Slot2Only)
+            }
+            .ok_or(VmError::OutOfMemory)?;
+            let buffer = vm.worker_roots().temporary_values.borrow()[root];
+            let wrapper = pointer.as_ptr().cast::<u64>();
+            write_u64_atomic(wrapper, 0, TaggedValue::from_u64(0).raw());
+            write_u64_atomic(wrapper, 1, TaggedValue::from_u64(capacity as u64).raw());
+            write_u64_atomic(wrapper, 2, buffer.raw());
+            // SAFETY: wrapper is live, aligned, and fully initialized.
+            Ok(unsafe { TaggedValue::from_heap_ptr(pointer.as_ptr()) })
         })
     }
 
@@ -336,10 +352,19 @@ impl Vm {
         let base = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(&selected, |vm| {
             let column = vm.new_list(selected.len())?;
+            if selected.is_empty() {
+                return Ok(column);
+            }
             let layout = vm.list_layout_unlocked(column)?;
-            let roots = vm.worker_roots().temporary_values.borrow();
-            for index in 0..selected.len() {
-                write_u64_atomic(layout.buffer, index, roots[base + index].raw());
+            {
+                let roots = vm.worker_roots().temporary_values.borrow();
+                for index in 0..selected.len() {
+                    write_u64_atomic(layout.buffer, index, roots[base + index].raw());
+                }
+            }
+            // SAFETY: if `layout.buffer` was allocated in LOS (`LargeTagged`), log any young refs stored.
+            unsafe {
+                vm.write_barrier_object(layout.buffer.cast::<u8>());
             }
             Ok(column)
         })
@@ -507,7 +532,7 @@ impl Vm {
         let hash =
             crate::builtin_ctx::with_heap_string_str(key, key_hash).ok_or(VmError::TypeError)?;
         // Fast path: in-place update or non-growing insert without allocating a Rust `String`.
-        {
+        let fast_outcome = {
             let _guard = self.stripe_write(map)?;
             let old = self.map_layout_unlocked(map)?;
             if old.capacity > 0 {
@@ -518,24 +543,43 @@ impl Vm {
                 if let Some(bucket) = found.0 {
                     if overwrite {
                         old.write_bucket(bucket, hash, key, value);
-                        return Ok((value, false));
+                        Some((Some(old.buffer), value, false))
+                    } else {
+                        Some((None, old.slot(bucket, 3), false))
                     }
-                    return Ok((old.slot(bucket, 3), false));
+                } else {
+                    let length = old.length + 1;
+                    let grow = length > old.capacity * 3 / 4 && old.capacity < MAX_CAPACITY;
+                    if !grow && let Some(bucket) = found.1 {
+                        old.write_bucket(bucket, hash, key, value);
+                        write_u64_atomic(
+                            old.wrapper,
+                            0,
+                            TaggedValue::from_u64(length as u64).raw(),
+                        );
+                        Some((Some(old.buffer), value, true))
+                    } else {
+                        None
+                    }
                 }
-                let length = old.length + 1;
-                let grow = length > old.capacity * 3 / 4 && old.capacity < MAX_CAPACITY;
-                if !grow && let Some(bucket) = found.1 {
-                    old.write_bucket(bucket, hash, key, value);
-                    write_u64_atomic(old.wrapper, 0, TaggedValue::from_u64(length as u64).raw());
-                    return Ok((value, true));
+            } else {
+                None
+            }
+        };
+        if let Some((written_buf, ret_val, inserted)) = fast_outcome {
+            if let Some(buf) = written_buf {
+                // SAFETY: `buf` is a live managed `MapBuffer` receiving heap `key` and possibly heap `value`.
+                unsafe {
+                    self.write_barrier_object(buf.cast::<u8>());
                 }
             }
+            return Ok((ret_val, inserted));
         }
         let text = string_key(key)?;
         let root = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(&[map, key, value], |vm| {
             loop {
-                let needed_cap = {
+                let (needed_cap, in_place) = {
                     let map = vm.worker_roots().temporary_values.borrow()[root];
                     let key = vm.worker_roots().temporary_values.borrow()[root + 1];
                     let value = vm.worker_roots().temporary_values.borrow()[root + 2];
@@ -545,28 +589,42 @@ impl Vm {
                     if let Some(bucket) = existing {
                         if overwrite {
                             old.write_bucket(bucket, hash, key, value);
-                            return Ok((value, false));
+                            (0, Some((Some(old.buffer), value, false)))
+                        } else {
+                            (0, Some((None, old.slot(bucket, 3), false)))
                         }
-                        return Ok((old.slot(bucket, 3), false));
+                    } else {
+                        let length = old.length + 1;
+                        let grow = old.capacity == 0
+                            || (length > old.capacity * 3 / 4 && old.capacity < MAX_CAPACITY);
+                        if !grow {
+                            let bucket = available.ok_or(VmError::ObjectTooLarge)?;
+                            old.write_bucket(bucket, hash, key, value);
+                            write_u64_atomic(
+                                old.wrapper,
+                                0,
+                                TaggedValue::from_u64(length as u64).raw(),
+                            );
+                            (0, Some((Some(old.buffer), value, true)))
+                        } else {
+                            let cap = old
+                                .capacity
+                                .checked_mul(2)
+                                .ok_or(VmError::ObjectTooLarge)?
+                                .max(4);
+                            (cap, None)
+                        }
                     }
-                    let length = old.length + 1;
-                    let grow = old.capacity == 0
-                        || (length > old.capacity * 3 / 4 && old.capacity < MAX_CAPACITY);
-                    if !grow {
-                        let bucket = available.ok_or(VmError::ObjectTooLarge)?;
-                        old.write_bucket(bucket, hash, key, value);
-                        write_u64_atomic(
-                            old.wrapper,
-                            0,
-                            TaggedValue::from_u64(length as u64).raw(),
-                        );
-                        return Ok((value, true));
-                    }
-                    old.capacity
-                        .checked_mul(2)
-                        .ok_or(VmError::ObjectTooLarge)?
-                        .max(4)
                 };
+                if let Some((written_buf, ret_val, inserted)) = in_place {
+                    if let Some(buf) = written_buf {
+                        // SAFETY: `buf` is a live managed `MapBuffer`.
+                        unsafe {
+                            vm.write_barrier_object(buf.cast::<u8>());
+                        }
+                    }
+                    return Ok((ret_val, inserted));
+                }
 
                 // Allocate rehash buffer outside the stripe lock.
                 let buffer = vm.map_buffer(needed_cap)?;
@@ -577,69 +635,111 @@ impl Vm {
                 let key = vm.worker_roots().temporary_values.borrow()[root + 1];
                 let value = vm.worker_roots().temporary_values.borrow()[root + 2];
                 let buffer = vm.worker_roots().temporary_values.borrow()[buf_slot];
-                let _guard = vm.stripe_write(map)?;
-                let old = vm.map_layout_unlocked(map)?;
-                let (existing, available) = old.find(&text, hash)?;
-                if let Some(bucket) = existing {
-                    if overwrite {
-                        old.write_bucket(bucket, hash, key, value);
-                        return Ok((value, false));
-                    }
-                    return Ok((old.slot(bucket, 3), false));
+                enum RehashOutcome {
+                    Retry,
+                    InPlace(Option<*mut u64>, TaggedValue, bool),
+                    Grown(*mut u64, *mut u64, u64, TaggedValue),
                 }
-                let length = old.length + 1;
-                let grow = old.capacity == 0
-                    || (length > old.capacity * 3 / 4 && old.capacity < MAX_CAPACITY);
-                if !grow {
-                    let bucket = available.ok_or(VmError::ObjectTooLarge)?;
-                    old.write_bucket(bucket, hash, key, value);
-                    write_u64_atomic(old.wrapper, 0, TaggedValue::from_u64(length as u64).raw());
-                    return Ok((value, true));
-                }
-                if old.capacity >= needed_cap {
-                    continue;
-                }
-
-                let fresh = MapLayout {
-                    wrapper: old.wrapper,
-                    buffer: buffer
-                        .as_heap_ptr()
-                        .ok_or(VmError::TypeError)?
-                        .cast_mut()
-                        .cast(),
-                    length: 0,
-                    capacity: needed_cap,
-                };
-                let mut occupied = 0;
-                for bucket in 0..old.capacity {
-                    if old.bucket_state(bucket)? == OCCUPIED {
-                        occupied += 1;
-                        let old_key = old.slot(bucket, 2);
-                        let old_text = string_key(old_key)?;
-                        let old_hash = key_hash(&old_text);
-                        if old.slot(bucket, 1).as_u64() != Some(old_hash) {
-                            return Err(VmError::TypeError);
+                let outcome = {
+                    let _guard = vm.stripe_write(map)?;
+                    let old = vm.map_layout_unlocked(map)?;
+                    let (existing, available) = old.find(&text, hash)?;
+                    if let Some(bucket) = existing {
+                        if overwrite {
+                            old.write_bucket(bucket, hash, key, value);
+                            RehashOutcome::InPlace(Some(old.buffer), value, false)
+                        } else {
+                            RehashOutcome::InPlace(None, old.slot(bucket, 3), false)
                         }
-                        let target = fresh
-                            .find(&old_text, old_hash)?
-                            .1
-                            .ok_or(VmError::TypeError)?;
-                        fresh.write_bucket(target, old_hash, old_key, old.slot(bucket, 3));
+                    } else {
+                        let length = old.length + 1;
+                        let grow = old.capacity == 0
+                            || (length > old.capacity * 3 / 4 && old.capacity < MAX_CAPACITY);
+                        if !grow {
+                            let bucket = available.ok_or(VmError::ObjectTooLarge)?;
+                            old.write_bucket(bucket, hash, key, value);
+                            write_u64_atomic(
+                                old.wrapper,
+                                0,
+                                TaggedValue::from_u64(length as u64).raw(),
+                            );
+                            RehashOutcome::InPlace(Some(old.buffer), value, true)
+                        } else if old.capacity >= needed_cap {
+                            RehashOutcome::Retry
+                        } else {
+                            let fresh = MapLayout {
+                                wrapper: old.wrapper,
+                                buffer: buffer
+                                    .as_heap_ptr()
+                                    .ok_or(VmError::TypeError)?
+                                    .cast_mut()
+                                    .cast(),
+                                length: 0,
+                                capacity: needed_cap,
+                            };
+                            let mut occupied = 0;
+                            for bucket in 0..old.capacity {
+                                if old.bucket_state(bucket)? == OCCUPIED {
+                                    occupied += 1;
+                                    let old_key = old.slot(bucket, 2);
+                                    let old_text = string_key(old_key)?;
+                                    let old_hash = key_hash(&old_text);
+                                    if old.slot(bucket, 1).as_u64() != Some(old_hash) {
+                                        return Err(VmError::TypeError);
+                                    }
+                                    let target = fresh
+                                        .find(&old_text, old_hash)?
+                                        .1
+                                        .ok_or(VmError::TypeError)?;
+                                    fresh.write_bucket(
+                                        target,
+                                        old_hash,
+                                        old_key,
+                                        old.slot(bucket, 3),
+                                    );
+                                }
+                            }
+                            if occupied != old.length {
+                                return Err(VmError::TypeError);
+                            }
+                            let bucket = fresh.find(&text, hash)?.1.ok_or(VmError::TypeError)?;
+                            fresh.write_bucket(bucket, hash, key, value);
+                            write_u64_atomic(
+                                old.wrapper,
+                                0,
+                                TaggedValue::from_u64(length as u64).raw(),
+                            );
+                            write_u64_atomic(
+                                old.wrapper,
+                                1,
+                                TaggedValue::from_u64(needed_cap as u64).raw(),
+                            );
+                            write_u64_atomic(old.wrapper, 2, buffer.raw());
+                            RehashOutcome::Grown(fresh.buffer, old.wrapper, buffer.raw(), value)
+                        }
+                    }
+                };
+                match outcome {
+                    RehashOutcome::Retry => continue,
+                    RehashOutcome::InPlace(written_buf, ret_val, inserted) => {
+                        if let Some(buf) = written_buf {
+                            // SAFETY: `buf` is a live managed `MapBuffer`.
+                            unsafe {
+                                vm.write_barrier_object(buf.cast::<u8>());
+                            }
+                        }
+                        return Ok((ret_val, inserted));
+                    }
+                    RehashOutcome::Grown(new_buf, wrapper, buf_raw, ret_val) => {
+                        // SAFETY: `new_buf` may be an LOS (`LargeTagged`) allocation receiving young
+                        // keys/values, and `wrapper[2]` was updated to point to `new_buf`.
+                        unsafe {
+                            vm.write_barrier_object(new_buf.cast::<u8>());
+                            vm.write_barrier_slot(wrapper.cast::<u8>(), wrapper.add(2), buf_raw);
+                        }
+                        return Ok((ret_val, true));
                     }
                 }
-                if occupied != old.length {
-                    return Err(VmError::TypeError);
-                }
-                let bucket = fresh.find(&text, hash)?.1.ok_or(VmError::TypeError)?;
-                fresh.write_bucket(bucket, hash, key, value);
-                write_u64_atomic(old.wrapper, 0, TaggedValue::from_u64(length as u64).raw());
-                write_u64_atomic(
-                    old.wrapper,
-                    1,
-                    TaggedValue::from_u64(needed_cap as u64).raw(),
-                );
-                write_u64_atomic(old.wrapper, 2, buffer.raw());
-                return Ok((value, true));
             }
         })
     }

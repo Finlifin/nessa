@@ -139,6 +139,7 @@ unsafe fn trace(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) -> bool 
     // SAFETY: weak processing runs after all ordinary tracing work under STW;
     // the registration lock keeps this UnsafeCell backing state alive.
     let roots = unsafe { &mut *context.cast::<VmRoots>().cast_mut() };
+    let reg_counts = unsafe { &*roots.func_reg_counts.data_ptr() };
     let scheduler = &mut roots.scheduler;
     let continuations = unsafe { &mut *roots.continuations.data_ptr() };
     let mut changed = false;
@@ -156,7 +157,14 @@ unsafe fn trace(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) -> bool 
                 unsafe { continuation.owner.forward() };
                 continuation.traced = true;
                 task.stacks
-                    .visit_captured_contexts_mut(handle, |stack| visit_stack_slots(stack, visitor))
+                    .visit_captured_contexts_mut(handle, |stack| {
+                        let bound = reg_counts
+                            .get(stack.current_func.0 as usize)
+                            .copied()
+                            .map(usize::from)
+                            .unwrap_or(runtime::GP_REGISTER_COUNT);
+                        visit_stack_slots(stack, bound, visitor);
+                    })
                     .expect("owner's capture checked under exclusive access");
                 changed = true;
             }
@@ -234,19 +242,17 @@ unsafe fn sweep(context: *const ()) {
     });
     // SAFETY: exclusive STW sweep pass with all mutators parked.
     unsafe {
-        roots.promises.for_each_shard_stopped_mut(|promises| {
-            promises.retain(|_, entry| {
-                if !entry.traced {
-                    entry.owner = None;
-                }
-                entry.traced
-                    || matches!(entry.state, crate::futures::PromiseState::Pending)
-                    || !entry.waiters.is_empty()
-                    || !entry.all_waiters.is_empty()
-                    || (entry.in_handler_scope
-                        && matches!(entry.state, crate::futures::PromiseState::Failed(_))
-                        && !entry.observed_failure)
-            });
+        roots.promises.retain_stopped_mut(|_, entry| {
+            if !entry.traced {
+                entry.owner = None;
+            }
+            entry.traced
+                || matches!(entry.state, crate::futures::PromiseState::Pending)
+                || !entry.waiters.is_empty()
+                || !entry.all_waiters.is_empty()
+                || (entry.in_handler_scope
+                    && matches!(entry.state, crate::futures::PromiseState::Failed(_))
+                    && !entry.observed_failure)
         });
     }
     roots
@@ -258,6 +264,7 @@ unsafe fn forward(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) {
     // SAFETY: the collector's forwarding phase follows weak closure/sweep,
     // retaining only reachable owners, with exclusive stopped state.
     let roots = unsafe { &mut *context.cast::<VmRoots>().cast_mut() };
+    let reg_counts = unsafe { &*roots.func_reg_counts.data_ptr() };
     let continuations = unsafe { &mut *roots.continuations.data_ptr() };
     for (&handle, continuation) in continuations.iter_mut() {
         unsafe { continuation.owner.forward() };
@@ -265,7 +272,14 @@ unsafe fn forward(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) {
             && task.stacks.has_capture(handle)
         {
             task.stacks
-                .visit_captured_contexts_mut(handle, |stack| visit_stack_slots(stack, visitor))
+                .visit_captured_contexts_mut(handle, |stack| {
+                    let bound = reg_counts
+                        .get(stack.current_func.0 as usize)
+                        .copied()
+                        .map(usize::from)
+                        .unwrap_or(runtime::GP_REGISTER_COUNT);
+                    visit_stack_slots(stack, bound, visitor);
+                })
                 .expect("retained owner has a capture");
         }
     }
@@ -299,8 +313,12 @@ unsafe fn forward(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) {
 
 /// Weak tracing writes forwarded addresses synchronously through mutable slots.
 /// Slots cannot escape this visit; only heap objects are queued for later work.
-pub(crate) fn visit_stack_slots(context: &mut StackContext, visitor: &mut dyn FnMut(NessaSlot)) {
-    context.visit_slots_mut(|value| {
+pub(crate) fn visit_stack_slots(
+    context: &mut StackContext,
+    register_bound: usize,
+    visitor: &mut dyn FnMut(NessaSlot),
+) {
+    context.visit_heap_slots_mut(register_bound, |value| {
         // SAFETY: mutable access to an aligned transparent u64 slot is exclusive
         // during STW. The GC visitor completes load/store before returning.
         visitor(unsafe { NessaSlot::from_raw_ptr((value as *mut TaggedValue).cast::<u64>()) });

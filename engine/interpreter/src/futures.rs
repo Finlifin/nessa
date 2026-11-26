@@ -1,9 +1,9 @@
 //! Async effect promises, `Future` heap handles, task-tree cancellation, and `await` dispatch.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use gc::{ObjectHeader, WeakObject};
+use gc::{ObjectHeader, ScanKind, WeakObject};
 use nsbc::{Instruction, Reg};
 use parking_lot::{Mutex, MutexGuard};
 use runtime::{
@@ -26,6 +26,8 @@ impl Default for PromiseShard {
 
 pub(crate) struct PromiseTable {
     shards: Box<[PromiseShard; PROMISE_SHARD_COUNT]>,
+    active_count: AtomicUsize,
+    non_empty_mask: AtomicU64,
 }
 
 pub(crate) struct LockedPromiseShards<'a> {
@@ -50,12 +52,27 @@ impl PromiseTable {
     pub(crate) fn new() -> Self {
         Self {
             shards: Box::new(std::array::from_fn(|_| PromiseShard::default())),
+            active_count: AtomicUsize::new(0),
+            non_empty_mask: AtomicU64::new(0),
         }
     }
 
     #[inline]
     pub(crate) fn shard(&self, fid: u64) -> &Mutex<FastHashMap<u64, PromiseEntry>> {
         &self.shards[(fid as usize) & (PROMISE_SHARD_COUNT - 1)].0
+    }
+
+    #[inline]
+    pub(crate) fn insert(&self, fid: u64, entry: PromiseEntry) {
+        let idx = (fid as usize) & (PROMISE_SHARD_COUNT - 1);
+        let prev = self.shards[idx].0.lock().insert(fid, entry);
+        if prev.is_none() {
+            self.active_count.fetch_add(1, Ordering::Release);
+            let bit = 1u64 << idx;
+            if (self.non_empty_mask.load(Ordering::Relaxed) & bit) == 0 {
+                self.non_empty_mask.fetch_or(bit, Ordering::Release);
+            }
+        }
     }
 
     /// Lock all shards touched by `fids` in strict ascending shard order (`0..64`),
@@ -76,11 +93,14 @@ impl PromiseTable {
         LockedPromiseShards { guards }
     }
 
+    #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.0.lock().len()).sum()
+        self.active_count.load(Ordering::Acquire)
     }
 
-    /// Visit every promise shard mutably during MMTk stop-the-world collection.
+    /// Visit every non-empty promise shard mutably during MMTk stop-the-world collection.
+    ///
+    /// Fast-skips all 64 shards with a single atomic load when no promises are live.
     ///
     /// # Safety
     /// Must only be called during STW GC when all mutator threads are parked and no
@@ -89,11 +109,49 @@ impl PromiseTable {
         &self,
         mut f: impl FnMut(&mut FastHashMap<u64, PromiseEntry>),
     ) {
-        for shard in self.shards.iter() {
-            // SAFETY: Caller guarantees exclusive STW collector access with all mutators stopped.
-            let map = unsafe { &mut *shard.0.data_ptr() };
-            f(map);
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return;
         }
+        let mut mask = self.non_empty_mask.load(Ordering::Acquire);
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            // SAFETY: Caller guarantees exclusive STW collector access with all mutators stopped.
+            let map = unsafe { &mut *self.shards[idx].0.data_ptr() };
+            if !map.is_empty() {
+                f(map);
+            }
+        }
+    }
+
+    /// Sweep promise shards during STW GC and refresh `active_count` and `non_empty_mask`.
+    ///
+    /// # Safety
+    /// Must only be called during STW GC when all mutator threads are parked and no
+    /// mutator holds any shard lock.
+    pub(crate) unsafe fn retain_stopped_mut(
+        &self,
+        mut keep: impl FnMut(&u64, &mut PromiseEntry) -> bool,
+    ) {
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut mask = self.non_empty_mask.load(Ordering::Acquire);
+        let mut new_mask = 0u64;
+        let mut remaining = 0usize;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            // SAFETY: Caller guarantees exclusive STW collector access with all mutators stopped.
+            let map = unsafe { &mut *self.shards[idx].0.data_ptr() };
+            map.retain(|fid, entry| keep(fid, entry));
+            if !map.is_empty() {
+                remaining += map.len();
+                new_mask |= 1u64 << idx;
+            }
+        }
+        self.non_empty_mask.store(new_mask, Ordering::Release);
+        self.active_count.store(remaining, Ordering::Release);
     }
 }
 
@@ -297,8 +355,13 @@ impl Vm {
             }
         };
         // SAFETY: the caller holds a mutator operation, no lock is held across allocation,
+        // `Future` wrappers store only a single immediate `u64` future_id (`ScanKind::Leaf`),
         // and the wrapper is rooted/published before the next safepoint.
-        let pointer = unsafe { self.worker.heap.alloc_object(future_ty, 1)? };
+        let pointer = unsafe {
+            self.worker
+                .heap
+                .alloc_object_with_scan_uninit(future_ty, 1, ScanKind::Leaf)?
+        };
         let payload = TaggedValue::from_u64(future_id).raw();
         // SAFETY: the freshly allocated payload has one 8-byte aligned u64 word.
         unsafe {
@@ -437,7 +500,7 @@ impl Vm {
             // root callbacks forward/clear `owner` during every GC weak pass.
             let owner =
                 unsafe { WeakObject::new(future_val.as_heap_ptr().expect("future heap wrapper")) };
-            vm.roots().promises.shard(future_id).lock().insert(
+            vm.roots().promises.insert(
                 future_id,
                 PromiseEntry {
                     parent_task: task_id,

@@ -67,18 +67,32 @@ impl Vm {
         index: u32,
         value: TaggedValue,
     ) -> Result<(), VmError> {
-        let (_, ty) = self.field_layout(object, index)?;
+        let (pointer, ty) = self.field_layout(object, index)?;
+        // Fast path: bypass `with_temporary_roots` when `value` already satisfies `ty`
+        // without allocating, so `object` cannot move before the store.
+        if let Some(checked) = self.try_assert_value_type_no_alloc(value, ty) {
+            let value = checked?;
+            let slot_ptr = unsafe { pointer.cast_mut().cast::<u64>().add(index as usize) };
+            // SAFETY: `field_layout` checked bounds/alignment and no allocation occurred;
+            // atomic `Release` store publishes the 64-bit `TaggedValue` without tearing or UB.
+            unsafe {
+                (&*slot_ptr.cast::<AtomicU64>()).store(value.raw(), Ordering::Release);
+                self.write_barrier_slot(pointer.cast_mut(), slot_ptr, value.raw());
+            }
+            return Ok(());
+        }
         let root = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(&[object, value], |vm| {
             let value = vm.worker_roots().temporary_values.borrow()[root + 1];
             let value = vm.assert_value_type(value, ty)?;
             let object = vm.worker_roots().temporary_values.borrow()[root];
             let (pointer, _) = vm.field_layout(object, index)?;
+            let slot_ptr = unsafe { pointer.cast_mut().cast::<u64>().add(index as usize) };
             // SAFETY: receiver reloaded after conversion and exact field bounds rechecked;
             // atomic `Release` store publishes the 64-bit `TaggedValue` without tearing or UB.
             unsafe {
-                (&*pointer.cast::<AtomicU64>().add(index as usize))
-                    .store(value.raw(), Ordering::Release);
+                (&*slot_ptr.cast::<AtomicU64>()).store(value.raw(), Ordering::Release);
+                vm.write_barrier_slot(pointer.cast_mut(), slot_ptr, value.raw());
             }
             Ok(())
         })

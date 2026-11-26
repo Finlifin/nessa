@@ -1,6 +1,7 @@
+pub use gc::dump_stats_json_if_configured;
 use gc::{
     ExternalRcHandle, GC_FLAGS, GcConfig, Heap, INLINE_BYTES_THRESHOLD, MAX_EXTERNAL_RC_BYTES,
-    MAX_LARGE_TAGGED_WORDS, NessaSlot, ObjectHeader, external_rc_clone_view, heap_string_bytes,
+    NessaSlot, ObjectHeader, external_rc_clone_view, heap_string_bytes,
 };
 use nsbc::{AddrMode, FuncId, Instruction, InstructionData, Opcode, ParameterAbi, Reg};
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -389,6 +390,17 @@ pub(crate) enum CachedTypeOpKind {
     Slow,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CachedNewObjectMeta {
+    Ready {
+        canon_ty: TypeIndex,
+        words: usize,
+        scan_kind: gc::ScanKind,
+    },
+    TypeError,
+    ObjectTooLarge,
+}
+
 #[derive(Default)]
 pub(crate) struct WorkerMetaCache {
     pub(crate) epoch: u64,
@@ -415,6 +427,9 @@ pub(crate) struct WorkerMetaCache {
     pub(crate) heap_type_meta: Vec<Option<CachedHeapTypeMeta>>,
     pub(crate) type_op_kinds: Vec<Option<CachedTypeOpKind>>,
     pub(crate) has_error_shape: Vec<Option<Result<bool, TypeIndex>>>,
+    pub(crate) new_object_meta: Vec<Option<CachedNewObjectMeta>>,
+    pub(crate) type_scan_kinds: Vec<Option<gc::ScanKind>>,
+    pub(crate) tuple_types: runtime::FastHashMap<Box<[TypeIndex]>, TypeIndex>,
 }
 
 /// Per-worker execution state owned exclusively by one OS thread.
@@ -488,6 +503,9 @@ pub(crate) struct VmRoots {
     pub(crate) wasm_host_imports: Mutex<std::collections::HashMap<i64, Vec<TaggedValue>>>,
     pub(crate) sync: Arc<sync_primitives::SyncRegistry>,
     pub(crate) uncollected_terminal_promises: AtomicUsize,
+    /// Per-function register scan bound (`register_count.max(param_count).max(1)`),
+    /// indexed by `FuncId.0` and read lock-free under STW GC to bound register scanning.
+    pub(crate) func_reg_counts: Mutex<Vec<u8>>,
 }
 
 impl Drop for VmRoots {
@@ -634,6 +652,7 @@ impl Vm {
             wasm_host_imports: Mutex::new(std::collections::HashMap::new()),
             sync,
             uncollected_terminal_promises: AtomicUsize::new(0),
+            func_reg_counts: Mutex::new(Vec::new()),
         })));
         // SAFETY: `roots` is a stable heap allocation outliving `_roots`. `PrimaryAuxShutdown`
         // drops first (joining all aux threads), then `_roots` unregisters `VmRoots`, and only
@@ -798,8 +817,43 @@ impl Vm {
             cache.heap_type_meta.clear();
             cache.type_op_kinds.clear();
             cache.has_error_shape.clear();
+            cache.new_object_meta.clear();
+            cache.type_scan_kinds.clear();
+            cache.tuple_types.clear();
         }
         cache
+    }
+
+    /// Post-write barrier after storing `target_raw` into `slot` of managed heap object `src_payload`.
+    ///
+    /// # Safety
+    /// `src_payload` must be a live managed object payload and `slot` an aligned 8-byte slot
+    /// inside it, within an active mutator operation.
+    #[inline(always)]
+    pub(crate) unsafe fn write_barrier_slot(
+        &mut self,
+        src_payload: *mut u8,
+        slot: *mut u64,
+        target_raw: u64,
+    ) {
+        // SAFETY: caller upholds live managed object and slot invariants.
+        unsafe {
+            self.worker
+                .heap
+                .write_barrier_post(src_payload, slot, target_raw);
+        }
+    }
+
+    /// Post-write object barrier for bulk/container mutations or fresh LOS object initialization.
+    ///
+    /// # Safety
+    /// `src_payload` must be a live managed object payload within an active mutator operation.
+    #[inline(always)]
+    pub(crate) unsafe fn write_barrier_object(&mut self, src_payload: *mut u8) {
+        // SAFETY: caller upholds live managed object invariant.
+        unsafe {
+            self.worker.heap.write_barrier_object(src_payload);
+        }
     }
 
     #[inline]
@@ -1495,8 +1549,20 @@ impl Vm {
     /// Add a compiled function to the VM.
     pub fn add_function(&mut self, code: FunctionCode) -> FuncId {
         let _operation = self.operation();
+        let reg_bound = code
+            .register_count
+            .max(code.param_count)
+            .max(1)
+            .min(runtime::GP_REGISTER_COUNT as u8);
         self.with_exclusive_shared_mut(|shared| {
             let id = shared.bytecode.add_function(code);
+            let mut counts = shared.roots.func_reg_counts.lock();
+            let idx = id.0 as usize;
+            if counts.len() <= idx {
+                counts.resize(idx + 1, runtime::GP_REGISTER_COUNT as u8);
+            }
+            counts[idx] = reg_bound;
+            drop(counts);
             shared.metadata_epoch.fetch_add(1, Ordering::Release);
             id
         })
@@ -1544,8 +1610,14 @@ impl Vm {
         if bytes.len() <= INLINE_BYTES_THRESHOLD {
             let payload_words = Self::inline_string_payload_words(bytes.len());
             // SAFETY: callers hold an operation, and publish the initialized value
-            // before ending it. No lock is held across allocation.
-            match unsafe { self.worker.heap.alloc_object(str_type, payload_words) } {
+            // before ending it. Inline strings hold only raw length + UTF-8 bytes (`ScanKind::Leaf`).
+            match unsafe {
+                self.worker.heap.alloc_object_with_scan_uninit(
+                    str_type,
+                    payload_words,
+                    gc::ScanKind::Leaf,
+                )
+            } {
                 Some(ptr) => unsafe {
                     *(ptr.as_ptr() as *mut u64) = bytes.len() as u64;
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr().add(8), bytes.len());
@@ -1592,9 +1664,16 @@ impl Vm {
             let root = self.worker_roots().temporary_values.borrow().len();
             self.with_temporary_roots(&[left, right], |vm| {
                 // SAFETY: active mutator operation; `left` and `right` are rooted in
-                // `temporary_values[root..root+2]` across `alloc_object` and reloaded below.
-                let ptr = unsafe { vm.worker.heap.alloc_object(str_type, payload_words) }
-                    .ok_or(VmError::OutOfMemory)?;
+                // `temporary_values[root..root+2]` across allocation and reloaded below.
+                // Inline strings contain only length + UTF-8 bytes (`ScanKind::Leaf`).
+                let ptr = unsafe {
+                    vm.worker.heap.alloc_object_with_scan_uninit(
+                        str_type,
+                        payload_words,
+                        gc::ScanKind::Leaf,
+                    )
+                }
+                .ok_or(VmError::OutOfMemory)?;
                 let (la, rb) = {
                     let roots = vm.worker_roots().temporary_values.borrow();
                     (roots[root], roots[root + 1])
@@ -1661,9 +1740,16 @@ impl Vm {
             let payload_words = Self::inline_string_payload_words(slice_len);
             let root = self.worker_roots().temporary_values.borrow().len();
             self.with_temporary_roots(&[src], |vm| {
-                // SAFETY: active mutator operation; `src` is rooted across `alloc_object`.
-                let ptr = unsafe { vm.worker.heap.alloc_object(str_type, payload_words) }
-                    .ok_or(VmError::OutOfMemory)?;
+                // SAFETY: active mutator operation; `src` is rooted across allocation.
+                // Inline strings contain only length + UTF-8 bytes (`ScanKind::Leaf`).
+                let ptr = unsafe {
+                    vm.worker.heap.alloc_object_with_scan_uninit(
+                        str_type,
+                        payload_words,
+                        gc::ScanKind::Leaf,
+                    )
+                }
+                .ok_or(VmError::OutOfMemory)?;
                 let reloaded = vm.worker_roots().temporary_values.borrow()[root];
                 let ps = reloaded.as_heap_ptr().ok_or(VmError::TypeError)?;
                 // SAFETY: `[start_byte..end_byte]` was verified on UTF-8 character boundaries of `src`.
@@ -2550,28 +2636,27 @@ impl Vm {
                     Ok(ty) => ty,
                     Err(error) => return DispatchResult::Error(error),
                 };
-                let (type_idx, words) = {
-                    let tp = self.type_pool_read();
-                    let Some(type_idx) = tp.canonical_type(raw_ty) else {
-                        return DispatchResult::Error(VmError::TypeError);
-                    };
-                    if tp.is_reserved_collection_role(type_idx) {
+                let (type_idx, words, scan_kind) = match self.cached_new_object_meta(raw_ty) {
+                    CachedNewObjectMeta::Ready {
+                        canon_ty,
+                        words,
+                        scan_kind,
+                    } => (canon_ty, words, scan_kind),
+                    CachedNewObjectMeta::TypeError => {
                         return DispatchResult::Error(VmError::TypeError);
                     }
-                    let words = match &tp.get(type_idx).kind {
-                        type_pool::TypeKind::Struct { fields, .. } => fields.len(),
-                        type_pool::TypeKind::Tuple { elements } => elements.len(),
-                        type_pool::TypeKind::Newtype { .. } => 1,
-                        _ => return DispatchResult::Error(VmError::TypeError),
-                    };
-                    if words > MAX_LARGE_TAGGED_WORDS {
+                    CachedNewObjectMeta::ObjectTooLarge => {
                         return DispatchResult::Error(VmError::ObjectTooLarge);
                     }
-                    (type_idx, words)
                 };
                 // SAFETY: slice owns an execution operation, no lock is held across allocation,
-                // and all payload slots are initialized before publishing to `dst`.
-                match unsafe { self.worker.heap.alloc_tagged_words(type_idx, words) } {
+                // `scan_kind` covers every non-leaf field, and all payload slots are overwritten
+                // with `UNIT` before publishing to `dst`.
+                match unsafe {
+                    self.worker
+                        .heap
+                        .alloc_tagged_words_with_scan(type_idx, words, scan_kind, true)
+                } {
                     Some(ptr) => {
                         for index in 0..words {
                             unsafe {
@@ -3269,9 +3354,20 @@ impl Vm {
         let payload_words = ClosureEnv::payload_words(capture_count);
         let closure_type = Intrinsic::Closure.type_index();
 
+        let scan_kind = if cap_len == 0 {
+            gc::ScanKind::Leaf
+        } else {
+            gc::ScanKind::AllTagged
+        };
+
         // SAFETY: slice holds an operation. Captures are re-read from rooted registers
-        // after allocation, and the completed closure is published to `dst`.
-        match unsafe { self.worker.heap.alloc_object(closure_type, payload_words) } {
+        // after allocation, all `payload_words` are overwritten by `ClosureEnv::write`,
+        // and the completed closure is published to `dst`.
+        match unsafe {
+            self.worker
+                .heap
+                .alloc_object_with_scan_uninit(closure_type, payload_words, scan_kind)
+        } {
             Some(ptr) => {
                 let t = self.task_mut(task_id).unwrap();
                 captures[..cap_len].copy_from_slice(&t.registers.regs[..cap_len]);
@@ -3446,6 +3542,9 @@ impl Vm {
             BuiltinOutcome::StartCancelUnwind => DispatchResult::StartCancelUnwind,
             BuiltinOutcome::ResumeCancelUnwind => DispatchResult::ResumeCancelUnwind,
             BuiltinOutcome::Exit(code) => {
+                if let Err(err) = gc::dump_stats_json_if_configured() {
+                    eprintln!("warning: failed to dump GC stats JSON: {err}");
+                }
                 std::process::exit(code);
             }
             BuiltinOutcome::Panic(msg) => DispatchResult::Error(VmError::Panic(msg)),
@@ -3768,11 +3867,12 @@ unsafe fn scan_vm_roots(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) 
     // (and no mutator ever holds `constants` or `promises` locks across allocation/safepoints),
     // giving exclusive access to `VmRoots` until collection finishes.
     let vm = unsafe { &mut *context.cast::<VmRoots>().cast_mut() };
-    vm.globals.visit_raw_slots_mut(|slot_ptr: *mut u64| {
+    vm.globals.visit_heap_raw_slots_mut(|slot_ptr: *mut u64| {
         // SAFETY: `slot_ptr` is an aligned `u64` slot inside `GlobalTable` stable across STW.
         visitor(unsafe { NessaSlot::from_raw_ptr(slot_ptr) });
     });
 
+    #[inline(always)]
     fn visit_tagged_slot(visitor: &mut dyn FnMut(NessaSlot), value: &mut TaggedValue) {
         // SAFETY: this exclusive aligned value slot lives until tracing ends.
         visitor(unsafe { NessaSlot::from_raw_ptr((value as *mut TaggedValue).cast::<u64>()) });
@@ -3780,14 +3880,17 @@ unsafe fn scan_vm_roots(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) 
 
     // SAFETY: Under STW, no mutator is reading or writing `constants` or `promises`.
     let constants = unsafe { &mut *vm.constants.data_ptr() };
-    for value in constants.values_mut() {
+    let exhaustive = gc::current_gc_is_exhaustive();
+    constants.visit_roots_for_gc(exhaustive, |value| {
         visit_tagged_slot(visitor, value);
-    }
+    });
 
     for slot in vm.worker_roots.iter_mut() {
         let worker_roots = slot.0.get_mut();
         for value in worker_roots.temporary_values.get_mut() {
-            visit_tagged_slot(visitor, value);
+            if value.is_heap() {
+                visit_tagged_slot(visitor, value);
+            }
         }
     }
 
@@ -3795,7 +3898,9 @@ unsafe fn scan_vm_roots(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) 
     let json_ancestors = unsafe { &mut *vm.json_writer_ancestors.data_ptr() };
     for stack in json_ancestors.values_mut() {
         for value in stack.iter_mut() {
-            visit_tagged_slot(visitor, value);
+            if value.is_heap() {
+                visit_tagged_slot(visitor, value);
+            }
         }
     }
 
@@ -3803,7 +3908,9 @@ unsafe fn scan_vm_roots(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) 
     let wasm_imports = unsafe { &mut *vm.wasm_host_imports.data_ptr() };
     for closures in wasm_imports.values_mut() {
         for value in closures.iter_mut() {
-            visit_tagged_slot(visitor, value);
+            if value.is_heap() {
+                visit_tagged_slot(visitor, value);
+            }
         }
     }
 
@@ -3813,6 +3920,7 @@ unsafe fn scan_vm_roots(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) 
             for entry in promises.values_mut() {
                 if (!entry.waiters.is_empty() || !entry.all_waiters.is_empty())
                     && let futures::PromiseState::Completed(ref mut value) = entry.state
+                    && value.is_heap()
                 {
                     visit_tagged_slot(visitor, value);
                 }
@@ -3820,27 +3928,41 @@ unsafe fn scan_vm_roots(context: *const (), visitor: &mut dyn FnMut(NessaSlot)) 
         });
     }
 
-    vm.sync.visit_roots_stopped(|value| {
-        visit_tagged_slot(visitor, value);
-    });
+    // SAFETY: Under STW, all mutator threads are parked and hold no sync shard locks.
+    unsafe {
+        vm.sync.visit_roots_stopped(|value| {
+            visit_tagged_slot(visitor, value);
+        });
+    }
 
+    // SAFETY: Under STW, no mutator is modifying `func_reg_counts`.
+    let reg_counts = unsafe { &*vm.func_reg_counts.data_ptr() };
     for task in vm.scheduler.iter_tasks_mut() {
         for handler in &mut task.ancestor_handlers {
-            visit_tagged_slot(visitor, &mut handler.closure_env);
+            if handler.closure_env.is_heap() {
+                visit_tagged_slot(visitor, &mut handler.closure_env);
+            }
         }
         for stack_context in task.stacks.root_contexts_mut() {
-            continuation_roots::visit_stack_slots(stack_context, visitor);
+            let bound = reg_counts
+                .get(stack_context.current_func.0 as usize)
+                .copied()
+                .map(usize::from)
+                .unwrap_or(runtime::GP_REGISTER_COUNT);
+            continuation_roots::visit_stack_slots(stack_context, bound, visitor);
         }
     }
 
     for slot in vm.worker_roots.iter_mut() {
         let worker_roots = slot.0.get_mut();
         for value in worker_roots.native_pins.get_mut() {
-            // SAFETY: only copied values handed to a live native call enter this
-            // buffer. Their addresses and native lifetime remain fixed under STW.
-            visitor(unsafe {
-                NessaSlot::from_pinning_root((value as *mut TaggedValue).cast::<u64>())
-            });
+            if value.is_heap() {
+                // SAFETY: only copied values handed to a live native call enter this
+                // buffer. Their addresses and native lifetime remain fixed under STW.
+                visitor(unsafe {
+                    NessaSlot::from_pinning_root((value as *mut TaggedValue).cast::<u64>())
+                });
+            }
         }
     }
 }

@@ -457,7 +457,11 @@ fn cmd_run(args: &[String]) {
         }
     };
     match result {
-        driver::RunResult::Ok => {}
+        driver::RunResult::Ok => {
+            if let Err(err) = driver::dump_gc_stats_json_if_configured() {
+                eprintln!("warning: failed to dump GC stats JSON: {err}");
+            }
+        }
         driver::RunResult::CompileError(diagnostics) => {
             for diag in &diagnostics {
                 eprintln!("error: {}", diag.message);
@@ -465,10 +469,12 @@ fn cmd_run(args: &[String]) {
             if diagnostics.is_empty() {
                 eprintln!("compilation failed");
             }
+            let _ = driver::dump_gc_stats_json_if_configured();
             process::exit(1);
         }
         driver::RunResult::RuntimeError(e) => {
             eprintln!("runtime error: {e}");
+            let _ = driver::dump_gc_stats_json_if_configured();
             process::exit(1);
         }
     }

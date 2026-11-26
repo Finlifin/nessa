@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::ptr;
-use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use runtime::{FastHashMap, FastHashSet, TaggedValue, TaskId};
@@ -222,6 +222,9 @@ type WaitIndexMap = FastHashMap<TaskId, Vec<WaitTarget>>;
 pub(crate) struct SyncRegistry {
     next_id: AtomicI64,
     shards: Box<[Mutex<SyncShard>; SYNC_SHARDS]>,
+    /// Bitmask of shards (`0..64`) containing at least one `Channel`, `Mutex`, `RwLock`, or `Once`.
+    /// Enables 1-atomic-load skip of all 64 shards during STW GC when no root-bearing sync objects exist.
+    active_root_shards: AtomicU64,
     wait_index: Box<[Mutex<WaitIndexMap>; SYNC_SHARDS]>,
     active_waiters: AtomicUsize,
     owned_index: Box<[Mutex<WaitIndexMap>; SYNC_SHARDS]>,
@@ -244,6 +247,7 @@ impl SyncRegistry {
         Self {
             next_id: AtomicI64::new(1),
             shards: Box::new(shards),
+            active_root_shards: AtomicU64::new(0),
             wait_index: Box::new(wait_index),
             active_waiters: AtomicUsize::new(0),
             owned_index: Box::new(owned_index),
@@ -251,6 +255,14 @@ impl SyncRegistry {
             committed_index: Box::new(committed_index),
             active_committed: AtomicUsize::new(0),
             atomics: AtomicArena::new(),
+        }
+    }
+
+    #[inline]
+    fn mark_root_shard_active(&self, id: i64) {
+        let bit = 1u64 << ((id as usize) & (SYNC_SHARDS - 1));
+        if (self.active_root_shards.load(Ordering::Relaxed) & bit) == 0 {
+            self.active_root_shards.fetch_or(bit, Ordering::Release);
         }
     }
 
@@ -356,28 +368,50 @@ impl SyncRegistry {
 
     /// Trace all GC-managed `TaggedValue`s stored inside `Channel`, `Mutex`, `RwLock`, and `Once`
     /// under MMTk stop-the-world when all mutator threads are parked.
-    pub(crate) fn visit_roots_stopped(&self, mut visit: impl FnMut(&mut TaggedValue)) {
-        for shard_mutex in self.shards.iter() {
-            let mut shard = shard_mutex.lock();
+    ///
+    /// # Safety
+    /// Must only be called under STW GC when all mutator threads are parked and hold no shard locks.
+    pub(crate) unsafe fn visit_roots_stopped(&self, mut visit: impl FnMut(&mut TaggedValue)) {
+        let mut mask = self.active_root_shards.load(Ordering::Acquire);
+        if mask == 0 {
+            return;
+        }
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            // SAFETY: Caller guarantees exclusive STW collector access with all mutators parked.
+            let shard = unsafe { &mut *self.shards[idx].data_ptr() };
             for ch in shard.channels.values_mut() {
                 for slot in &mut ch.buf {
-                    visit(slot);
+                    if slot.is_heap() {
+                        visit(slot);
+                    }
                 }
                 for (_, slot) in &mut ch.offers {
-                    visit(slot);
+                    if slot.is_heap() {
+                        visit(slot);
+                    }
                 }
                 for slot in ch.accepted_receivers.values_mut() {
-                    visit(slot);
+                    if slot.is_heap() {
+                        visit(slot);
+                    }
                 }
             }
             for mu in shard.mutexes.values_mut() {
-                visit(&mut mu.value);
+                if mu.value.is_heap() {
+                    visit(&mut mu.value);
+                }
             }
             for rw in shard.rwlocks.values_mut() {
-                visit(&mut rw.value);
+                if rw.value.is_heap() {
+                    visit(&mut rw.value);
+                }
             }
             for once in shard.onces.values_mut() {
-                if let OnceState::Complete(ref mut val) = once.state {
+                if let OnceState::Complete(ref mut val) = once.state
+                    && val.is_heap()
+                {
                     visit(val);
                 }
             }
@@ -656,6 +690,7 @@ impl SyncRegistry {
             woken_receiver: None,
         };
         self.shard(id).lock().channels.insert(id, entry);
+        self.mark_root_shard_active(id);
         Ok(id)
     }
 
@@ -1009,6 +1044,7 @@ impl SyncRegistry {
             woken: None,
         };
         self.shard(id).lock().mutexes.insert(id, entry);
+        self.mark_root_shard_active(id);
         id
     }
 
@@ -1180,6 +1216,7 @@ impl SyncRegistry {
             woken_readers: FastHashSet::default(),
         };
         self.shard(id).lock().rwlocks.insert(id, entry);
+        self.mark_root_shard_active(id);
         id
     }
 
@@ -1614,6 +1651,7 @@ impl SyncRegistry {
             woken_runner: None,
         };
         self.shard(id).lock().onces.insert(id, entry);
+        self.mark_root_shard_active(id);
         id
     }
 

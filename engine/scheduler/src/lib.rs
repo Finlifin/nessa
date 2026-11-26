@@ -6,7 +6,7 @@ mod win_reactor;
 use std::cell::UnsafeCell;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use nsbc::FuncId;
@@ -193,23 +193,45 @@ impl ArenaSlot {
     }
 }
 
+const CHUNK_MASK_WORDS: usize = CHUNK_SIZE / 64;
+
 struct ArenaChunk {
+    occupied_count: AtomicUsize,
+    occupied_mask: [AtomicU64; CHUNK_MASK_WORDS],
     slots: [ArenaSlot; CHUNK_SIZE],
 }
 
 impl ArenaChunk {
     fn new_boxed() -> Box<Self> {
-        let mut vec = Vec::with_capacity(CHUNK_SIZE);
-        for _ in 0..CHUNK_SIZE {
-            vec.push(ArenaSlot::new());
-        }
-        let boxed_slice = vec.into_boxed_slice();
-        // SAFETY: `ArenaChunk` is a single-field wrapper around `[ArenaSlot; CHUNK_SIZE]`
-        // and `boxed_slice` has exact length `CHUNK_SIZE`.
+        let mut uninit = Box::<Self>::new_uninit();
+        let ptr = uninit.as_mut_ptr();
+        // SAFETY: Every field of `ArenaChunk` is initialized in-place on the heap
+        // before calling `assume_init`, avoiding a large stack copy of `[ArenaSlot; CHUNK_SIZE]`.
         unsafe {
-            let raw = Box::into_raw(boxed_slice) as *mut ArenaChunk;
-            Box::from_raw(raw)
+            ptr::addr_of_mut!((*ptr).occupied_count).write(AtomicUsize::new(0));
+            let mask_ptr = ptr::addr_of_mut!((*ptr).occupied_mask).cast::<AtomicU64>();
+            for i in 0..CHUNK_MASK_WORDS {
+                mask_ptr.add(i).write(AtomicU64::new(0));
+            }
+            let slots_ptr = ptr::addr_of_mut!((*ptr).slots).cast::<ArenaSlot>();
+            for i in 0..CHUNK_SIZE {
+                slots_ptr.add(i).write(ArenaSlot::new());
+            }
+            uninit.assume_init()
         }
+    }
+
+    #[inline]
+    fn mark_occupied(&self, local_idx: usize) {
+        self.occupied_mask[local_idx >> 6].fetch_or(1u64 << (local_idx & 63), Ordering::Release);
+        self.occupied_count.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn mark_vacant(&self, local_idx: usize) {
+        self.occupied_mask[local_idx >> 6]
+            .fetch_and(!(1u64 << (local_idx & 63)), Ordering::Release);
+        self.occupied_count.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -357,6 +379,11 @@ impl TaskArena {
         unsafe {
             *slot.task.get() = Some(boxed_task);
         }
+        let chunk_idx = (slot_idx as usize) >> CHUNK_BITS;
+        let local_idx = (slot_idx as usize) & CHUNK_MASK;
+        // SAFETY: `ensure_slot(slot_idx)` already published `self.chunks[chunk_idx]`.
+        let chunk = unsafe { &*self.chunks[chunk_idx].load(Ordering::Acquire) };
+        chunk.mark_occupied(local_idx);
         self.occupied.fetch_add(1, Ordering::AcqRel);
         id
     }
@@ -399,26 +426,30 @@ impl TaskArena {
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut TaskState> {
-        let bound = self.high_water_slots.load(Ordering::Acquire);
-        (0..bound).filter_map(|idx| {
-            let slot = self.slot(idx)?;
-            // SAFETY: `&mut self` guarantees exclusive access to all slots.
-            unsafe { (*slot.task.get()).as_deref_mut() }
-        })
+        // SAFETY: `&mut self` guarantees exclusive access to all slots.
+        unsafe { self.iter_stopped_mut() }
     }
 
     /// Mutably iterate all occupied `TaskState`s when all mutator workers are stopped.
+    ///
+    /// Skips empty chunks and vacant 64-slot words via per-chunk occupancy bitmasks and
+    /// stops as soon as all `occupied` tasks have been visited.
     ///
     /// # Safety
     /// Must only be called when all mutator workers are stopped (e.g. STW GC or `&mut Scheduler`)
     /// and non-mutator threads (`nessa-io-reactor`) never access `ArenaSlot::task`.
     pub unsafe fn iter_stopped_mut(&self) -> impl Iterator<Item = &mut TaskState> {
-        let bound = self.high_water_slots.load(Ordering::Acquire);
-        (0..bound).filter_map(|idx| {
-            let slot = self.slot(idx)?;
-            // SAFETY: Upheld by caller (stopped mutator world).
-            unsafe { (*slot.task.get()).as_deref_mut() }
-        })
+        let total_occupied = self.occupied.load(Ordering::Acquire);
+        let bound = self.high_water_slots.load(Ordering::Acquire) as usize;
+        let num_chunks = bound.div_ceil(CHUNK_SIZE).min(MAX_CHUNKS);
+        StoppedTaskIterMut {
+            arena: self,
+            num_chunks,
+            chunk_idx: 0,
+            word_idx: CHUNK_MASK_WORDS,
+            cur_word: 0,
+            remaining: total_occupied,
+        }
     }
 
     /// Iterate all occupied `TaskState`s when no worker threads are concurrently mutating tasks.
@@ -426,12 +457,63 @@ impl TaskArena {
     /// # Safety
     /// Must only be called when all workers are stopped (e.g. STW GC or outside `Vm::run`).
     pub unsafe fn iter_stopped(&self) -> impl Iterator<Item = &TaskState> {
-        let bound = self.high_water_slots.load(Ordering::Acquire);
-        (0..bound).filter_map(|idx| {
-            let slot = self.slot(idx)?;
-            // SAFETY: Caller guarantees all workers are stopped.
-            unsafe { (*slot.task.get()).as_deref() }
-        })
+        // SAFETY: Caller guarantees all workers are stopped; we only expose shared `&TaskState`.
+        unsafe { self.iter_stopped_mut() }.map(|task| &*task)
+    }
+}
+
+struct StoppedTaskIterMut<'a> {
+    arena: &'a TaskArena,
+    num_chunks: usize,
+    chunk_idx: usize,
+    word_idx: usize,
+    cur_word: u64,
+    remaining: usize,
+}
+
+impl<'a> Iterator for StoppedTaskIterMut<'a> {
+    type Item = &'a mut TaskState;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.remaining > 0 {
+            if self.cur_word != 0 {
+                let bit = self.cur_word.trailing_zeros() as usize;
+                self.cur_word &= self.cur_word - 1;
+                let local_idx = (self.word_idx - 1) * 64 + bit;
+                let chunk_ptr = self.arena.chunks[self.chunk_idx - 1].load(Ordering::Acquire);
+                // SAFETY: chunk was validated non-null when loaded below; STW gives exclusive access.
+                let chunk = unsafe { &*chunk_ptr };
+                if let Some(task) = unsafe { (*chunk.slots[local_idx].task.get()).as_deref_mut() } {
+                    self.remaining -= 1;
+                    return Some(task);
+                }
+                continue;
+            }
+            if self.word_idx < CHUNK_MASK_WORDS {
+                let chunk_ptr = self.arena.chunks[self.chunk_idx - 1].load(Ordering::Acquire);
+                // SAFETY: chunk was validated non-null when advancing `self.chunk_idx`.
+                let chunk = unsafe { &*chunk_ptr };
+                self.cur_word = chunk.occupied_mask[self.word_idx].load(Ordering::Acquire);
+                self.word_idx += 1;
+                continue;
+            }
+            if self.chunk_idx >= self.num_chunks {
+                return None;
+            }
+            let chunk_ptr = self.arena.chunks[self.chunk_idx].load(Ordering::Acquire);
+            self.chunk_idx += 1;
+            if chunk_ptr.is_null() {
+                continue;
+            }
+            // SAFETY: Published `ArenaChunk` lives until `TaskArena::drop`.
+            let chunk = unsafe { &*chunk_ptr };
+            if chunk.occupied_count.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            self.word_idx = 0;
+        }
+        None
     }
 }
 
@@ -1543,6 +1625,12 @@ impl Scheduler {
             let next_gen = id.generation().wrapping_add(1);
             slot.generation.store(next_gen, Ordering::Release);
             slot.cancelled.store(false, Ordering::Release);
+            let slot_idx = id.slot() as usize;
+            let chunk_ptr = inner.arena.chunks[slot_idx >> CHUNK_BITS].load(Ordering::Acquire);
+            if !chunk_ptr.is_null() {
+                // SAFETY: `slot` belongs to this published chunk.
+                unsafe { &*chunk_ptr }.mark_vacant(slot_idx & CHUNK_MASK);
+            }
             inner.arena.occupied.fetch_sub(1, Ordering::AcqRel);
             parent
         };

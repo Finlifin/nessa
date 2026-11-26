@@ -1226,6 +1226,17 @@ impl GlobalTable {
             visit(std::ptr::from_mut(atom.get_mut()));
         }
     }
+
+    /// Visit only heap-tagged raw value slots during exclusive stopped-world root tracing,
+    /// filtering out immediate/scalar globals without invoking the visitor.
+    pub fn visit_heap_raw_slots_mut(&mut self, mut visit: impl FnMut(*mut u64)) {
+        for atom in &mut self.values {
+            let slot = atom.get_mut();
+            if TaggedValue::from_raw(*slot).is_heap() {
+                visit(std::ptr::from_mut(slot));
+            }
+        }
+    }
 }
 
 impl Default for GlobalTable {
@@ -1313,11 +1324,19 @@ mod global_tests {
 /// Runtime constant pool (values loaded by LOAD_CONST).
 pub struct ConstantPool {
     values: Vec<TaggedValue>,
+    /// Number of leading entries already scanned by a previous GC and unmodified since.
+    /// Under generational GC (`StickyImmix`), all heap objects in `values[..mature_len]`
+    /// are immutable leaf constants promoted/marked mature by the prior collection, so
+    /// nursery GCs only need to scan `values[mature_len..]`.
+    mature_len: usize,
 }
 
 impl ConstantPool {
     pub fn new() -> Self {
-        Self { values: Vec::new() }
+        Self {
+            values: Vec::new(),
+            mature_len: 0,
+        }
     }
 
     pub fn push(&mut self, val: TaggedValue) -> u32 {
@@ -1338,6 +1357,9 @@ impl ConstantPool {
             self.values.resize(pos + 1, TaggedValue::UNIT);
         }
         self.values[pos] = val;
+        if pos < self.mature_len {
+            self.mature_len = pos;
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -1358,9 +1380,34 @@ impl ConstantPool {
     }
 
     /// Update registered value slots during exclusive stopped-world root tracing.
-    /// Forwarding preserves each slot's type and initialization state.
+    /// Resets maturity tracking conservatively since callers may mutate any slot.
     pub fn values_mut(&mut self) -> &mut [TaggedValue] {
+        self.mature_len = 0;
         &mut self.values
+    }
+
+    /// Visit heap-tagged constant slots for stopped-world GC root scanning.
+    ///
+    /// During exhaustive (full-heap) collections, scans all `0..len` slots so moving
+    /// defragmentation updates every mature reference. During generational nursery
+    /// collections (`exhaustive == false`), skips `0..mature_len` (already scanned and
+    /// promoted mature by an earlier GC) and scans only newly added or modified entries.
+    pub fn visit_roots_for_gc(
+        &mut self,
+        exhaustive: bool,
+        mut visit: impl FnMut(&mut TaggedValue),
+    ) {
+        let start = if exhaustive {
+            0
+        } else {
+            self.mature_len.min(self.values.len())
+        };
+        for value in &mut self.values[start..] {
+            if value.is_heap() {
+                visit(value);
+            }
+        }
+        self.mature_len = self.values.len();
     }
 }
 
@@ -1544,5 +1591,44 @@ mod tests {
         rf.set(Reg(1), TaggedValue::from_i64(20));
         assert_eq!(rf.get(Reg(0)).as_i64(), Some(10));
         assert_eq!(rf.get(Reg(1)).as_i64(), Some(20));
+    }
+
+    #[test]
+    fn constant_pool_generational_scan_tracks_maturity_and_mutations() {
+        let mut pool = ConstantPool::new();
+        // Fake aligned non-zero heap-tagged pointers (low 3 bits == 0) for slot-visiting verification.
+        let h1 = TaggedValue::from_raw(0x1000);
+        let h2 = TaggedValue::from_raw(0x2000);
+        let h3 = TaggedValue::from_raw(0x3000);
+        let h4 = TaggedValue::from_raw(0x4000);
+        pool.push(h1);
+        pool.push(TaggedValue::from_i64(7)); // immediate: filtered out
+        pool.push(h2);
+
+        // First nursery GC scans all heap slots (`0..3`).
+        let mut visited = Vec::new();
+        pool.visit_roots_for_gc(false, |v| visited.push(v.raw()));
+        assert_eq!(visited, vec![0x1000, 0x2000]);
+
+        // Second nursery GC with no new constants skips all mature entries.
+        visited.clear();
+        pool.visit_roots_for_gc(false, |v| visited.push(v.raw()));
+        assert!(visited.is_empty());
+
+        // Appending a new constant causes the next nursery GC to scan only the new suffix.
+        pool.push(h3);
+        pool.visit_roots_for_gc(false, |v| visited.push(v.raw()));
+        assert_eq!(visited, vec![0x3000]);
+
+        // Overwriting an older slot via `set` rolls back maturity watermark to that index.
+        pool.set(0, h4);
+        visited.clear();
+        pool.visit_roots_for_gc(false, |v| visited.push(v.raw()));
+        assert_eq!(visited, vec![0x4000, 0x2000, 0x3000]);
+
+        // Exhaustive GC always scans all heap entries regardless of maturity.
+        visited.clear();
+        pool.visit_roots_for_gc(true, |v| visited.push(v.raw()));
+        assert_eq!(visited, vec![0x4000, 0x2000, 0x3000]);
     }
 }

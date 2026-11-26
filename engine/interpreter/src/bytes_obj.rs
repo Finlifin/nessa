@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gc::{
     ExternalRcHandle, INLINE_BYTES_THRESHOLD, MAX_EXTERNAL_RC_BYTES, ObjectHeader, PayloadRole,
-    external_rc_backing_parts, heap_string_bytes,
+    ScanKind, external_rc_backing_parts, heap_string_bytes,
 };
 use runtime::{Number, TaggedValue};
 use type_pool::CollectionRole;
@@ -323,9 +323,14 @@ impl Vm {
         let buffer = self.alloc_bytes_buffer(capacity)?;
         let base = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(&[buffer], |vm| {
-            // SAFETY: `buffer` is rooted in `temporary_values` across `alloc_object`.
-            let wrapper_ptr =
-                unsafe { vm.worker.heap.alloc_object(bytes_ty, 4) }.ok_or(VmError::OutOfMemory)?;
+            // SAFETY: `buffer` is rooted in `temporary_values` across allocation;
+            // only word 3 holds the managed buffer reference (`ScanKind::Slot3Only`).
+            let wrapper_ptr = unsafe {
+                vm.worker
+                    .heap
+                    .alloc_object_with_scan_uninit(bytes_ty, 4, ScanKind::Slot3Only)
+            }
+            .ok_or(VmError::OutOfMemory)?;
             let reloaded_buf = vm.worker_roots().temporary_values.borrow()[base];
             let wrapper = wrapper_ptr.as_ptr().cast::<u64>();
             write_u64_atomic(wrapper, 0, TaggedValue::from_u64(initial_len as u64).raw());
@@ -358,9 +363,14 @@ impl Vm {
         }
         let base = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(&[buffer], |vm| {
-            // SAFETY: `buffer` is rooted in `temporary_values` across `alloc_object`.
-            let wrapper_ptr =
-                unsafe { vm.worker.heap.alloc_object(bytes_ty, 4) }.ok_or(VmError::OutOfMemory)?;
+            // SAFETY: `buffer` is rooted in `temporary_values` across allocation;
+            // only word 3 holds the managed buffer reference (`ScanKind::Slot3Only`).
+            let wrapper_ptr = unsafe {
+                vm.worker
+                    .heap
+                    .alloc_object_with_scan_uninit(bytes_ty, 4, ScanKind::Slot3Only)
+            }
+            .ok_or(VmError::OutOfMemory)?;
             let reloaded_buf = vm.worker_roots().temporary_values.borrow()[base];
             let wrapper = wrapper_ptr.as_ptr().cast::<u64>();
             write_u64_atomic(wrapper, 0, TaggedValue::from_u64(len as u64).raw());
@@ -443,6 +453,10 @@ impl Vm {
             write_u64_atomic(old.wrapper, 1, TaggedValue::from_u64(0).raw());
             write_u64_atomic(old.wrapper, 2, TaggedValue::from_u64(new_cap as u64).raw());
             write_u64_atomic(old.wrapper, 3, new_buf.raw());
+            // SAFETY: `old.wrapper` is a live managed `Bytes` wrapper whose slot 3 now references `new_buf`.
+            unsafe {
+                vm.write_barrier_slot(old.wrapper.cast::<u8>(), old.wrapper.add(3), new_buf.raw());
+            }
             Ok(reloaded_bytes)
         })
     }
@@ -546,8 +560,13 @@ impl Vm {
         }
         let base = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(&[bytes_val], |vm| {
-            // SAFETY: `bytes_val` is rooted in `temporary_values` across `alloc_object`.
-            let Some(wrapper_ptr) = (unsafe { vm.worker.heap.alloc_object(bytes_ty, 4) }) else {
+            // SAFETY: `bytes_val` is rooted in `temporary_values` across allocation;
+            // only word 3 holds the managed buffer reference (`ScanKind::Slot3Only`).
+            let Some(wrapper_ptr) = (unsafe {
+                vm.worker
+                    .heap
+                    .alloc_object_with_scan_uninit(bytes_ty, 4, ScanKind::Slot3Only)
+            }) else {
                 let reloaded = vm.worker_roots().temporary_values.borrow()[base];
                 if let Ok(reloaded_layout) = vm.bytes_layout(reloaded)
                     && !reloaded_layout.buffer_payload.is_null()
@@ -598,9 +617,13 @@ impl Vm {
             }
             let inner_base = vm.worker_roots().temporary_values.borrow().len();
             vm.with_temporary_roots(&[new_buf], |vm| {
-                // SAFETY: `new_buf` is rooted across wrapper allocation.
-                let wrapper_ptr = unsafe { vm.worker.heap.alloc_object(bytes_ty, 4) }
-                    .ok_or(VmError::OutOfMemory)?;
+                // SAFETY: `new_buf` is rooted across wrapper allocation (`ScanKind::Slot3Only`).
+                let wrapper_ptr = unsafe {
+                    vm.worker
+                        .heap
+                        .alloc_object_with_scan_uninit(bytes_ty, 4, ScanKind::Slot3Only)
+                }
+                .ok_or(VmError::OutOfMemory)?;
                 let reloaded_buf = vm.worker_roots().temporary_values.borrow()[inner_base];
                 let wrapper = wrapper_ptr.as_ptr().cast::<u64>();
                 write_u64_atomic(wrapper, 0, TaggedValue::from_u64(len as u64).raw());
@@ -694,9 +717,13 @@ impl Vm {
             }
             let inner_base = vm.worker_roots().temporary_values.borrow().len();
             vm.with_temporary_roots(&[buf], |vm| {
-                // SAFETY: `buf` is rooted across wrapper allocation.
-                let wrapper_ptr = unsafe { vm.worker.heap.alloc_object(bytes_ty, 4) }
-                    .ok_or(VmError::OutOfMemory)?;
+                // SAFETY: `buf` is rooted across wrapper allocation (`ScanKind::Slot3Only`).
+                let wrapper_ptr = unsafe {
+                    vm.worker
+                        .heap
+                        .alloc_object_with_scan_uninit(bytes_ty, 4, ScanKind::Slot3Only)
+                }
+                .ok_or(VmError::OutOfMemory)?;
                 let reloaded_buf = vm.worker_roots().temporary_values.borrow()[inner_base];
                 let wrapper = wrapper_ptr.as_ptr().cast::<u64>();
                 write_u64_atomic(wrapper, 0, TaggedValue::from_u64(str_len as u64).raw());

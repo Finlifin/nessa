@@ -59,9 +59,16 @@ impl Vm {
             }
         };
         // SAFETY: callers hold execution operations. Inputs are owned scalar
-        // snapshots; GC can scan existing roots while allocation is stopped.
-        let payload = unsafe { self.worker.heap.alloc_object(kind.type_index(), words) }
-            .ok_or(VmError::OutOfMemory)?;
+        // snapshots; boxed numbers are pure scalar payloads (`ScanKind::Leaf`)
+        // fully overwritten before publication.
+        let payload = unsafe {
+            self.worker.heap.alloc_object_with_scan_uninit(
+                kind.type_index(),
+                words,
+                gc::ScanKind::Leaf,
+            )
+        }
+        .ok_or(VmError::OutOfMemory)?;
         // SAFETY: this fresh allocation has one or two aligned u64 words.
         // No allocation or safepoint occurs between initialization and publication.
         unsafe {

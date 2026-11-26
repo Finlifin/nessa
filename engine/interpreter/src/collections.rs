@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gc::{MAX_LARGE_TAGGED_WORDS, ObjectHeader};
+use gc::{MAX_LARGE_TAGGED_WORDS, ObjectHeader, ScanKind};
 use nsbc::Reg;
 use runtime::{Number, TaggedValue, TaskId};
 use str_interner::StrId;
@@ -288,11 +288,13 @@ impl Vm {
             return Err(VmError::ObjectTooLarge);
         }
         let ty = self
-            .type_pool_read()
-            .list_buffer_type()
+            .cached_list_roles()
+            .map(|(_, bt)| bt)
+            .or_else(|| self.type_pool_read().list_buffer_type())
             .ok_or(VmError::TypeError)?;
-        // SAFETY: execution owns the mutator and holds no lock across allocation.
-        let pointer = unsafe { self.worker.heap.alloc_tagged_words(ty, capacity) }
+        // SAFETY: execution owns the mutator, holds no lock across allocation,
+        // and all `capacity` slots are overwritten with `UNIT` immediately below.
+        let pointer = unsafe { self.worker.heap.alloc_tagged_words_uninit(ty, capacity) }
             .ok_or(VmError::OutOfMemory)?;
         let base = pointer.as_ptr().cast::<u64>();
         for index in 0..capacity {
@@ -306,41 +308,45 @@ impl Vm {
         if length > MAX_CAPACITY {
             return Err(VmError::ObjectTooLarge);
         }
-        let ty = {
-            let tp = self.type_pool_read();
-            let list_ty = tp.list_type().ok_or(VmError::TypeError)?;
-            tp.list_buffer_type().ok_or(VmError::TypeError)?;
-            list_ty
-        };
-        // SAFETY: initialize this fresh wrapper before another allocation or safepoint.
-        let pointer =
-            unsafe { self.worker.heap.alloc_object(ty, 3) }.ok_or(VmError::OutOfMemory)?;
-        let wrapper_init = pointer.as_ptr().cast::<u64>();
-        write_u64_atomic(wrapper_init, 0, TaggedValue::from_u64(0).raw());
-        write_u64_atomic(wrapper_init, 1, TaggedValue::from_u64(0).raw());
-        write_u64_atomic(wrapper_init, 2, TaggedValue::NULL.raw());
-        // SAFETY: wrapper is live and initialized; the next allocation roots it.
-        let value = unsafe { TaggedValue::from_heap_ptr(pointer.as_ptr()) };
-        let root = self.worker_roots().temporary_values.borrow().len();
-        self.with_temporary_roots(&[value], |vm| {
-            if length != 0 {
-                let buffer = vm.list_buffer(length)?;
-                vm.worker_roots().temporary_values.borrow_mut().push(buffer);
-                let value = vm.worker_roots().temporary_values.borrow()[root];
-                let layout = vm.list_layout_unlocked(value)?;
-                write_u64_atomic(
-                    layout.wrapper,
-                    0,
-                    TaggedValue::from_u64(length as u64).raw(),
-                );
-                write_u64_atomic(
-                    layout.wrapper,
-                    1,
-                    TaggedValue::from_u64(length as u64).raw(),
-                );
-                write_u64_atomic(layout.wrapper, 2, buffer.raw());
+        let ty = self
+            .cached_list_roles()
+            .map(|(lt, _)| lt)
+            .ok_or(VmError::TypeError)?;
+        if length == 0 {
+            // SAFETY: 3-word wrapper is always nursery-allocated and fully overwritten below;
+            // only slot 2 holds a managed reference (`ScanKind::Slot2Only`).
+            let pointer = unsafe {
+                self.worker
+                    .heap
+                    .alloc_object_with_scan_uninit(ty, 3, ScanKind::Slot2Only)
             }
-            Ok(vm.worker_roots().temporary_values.borrow()[root])
+            .ok_or(VmError::OutOfMemory)?;
+            let wrapper = pointer.as_ptr().cast::<u64>();
+            write_u64_atomic(wrapper, 0, TaggedValue::from_u64(0).raw());
+            write_u64_atomic(wrapper, 1, TaggedValue::from_u64(0).raw());
+            write_u64_atomic(wrapper, 2, TaggedValue::NULL.raw());
+            // SAFETY: wrapper is live, aligned, and initialized.
+            return Ok(unsafe { TaggedValue::from_heap_ptr(pointer.as_ptr()) });
+        }
+        // Allocate buffer BEFORE wrapper so wrapper is always fresh in the nursery when
+        // storing `buffer` into `wrapper[2]` (generational GC cannot promote wrapper first).
+        let buffer = self.list_buffer(length)?;
+        let root = self.worker_roots().temporary_values.borrow().len();
+        self.with_temporary_roots(&[buffer], |vm| {
+            // SAFETY: `buffer` is rooted across wrapper allocation; all 3 words are overwritten.
+            let pointer = unsafe {
+                vm.worker
+                    .heap
+                    .alloc_object_with_scan_uninit(ty, 3, ScanKind::Slot2Only)
+            }
+            .ok_or(VmError::OutOfMemory)?;
+            let buffer = vm.worker_roots().temporary_values.borrow()[root];
+            let wrapper = pointer.as_ptr().cast::<u64>();
+            write_u64_atomic(wrapper, 0, TaggedValue::from_u64(length as u64).raw());
+            write_u64_atomic(wrapper, 1, TaggedValue::from_u64(length as u64).raw());
+            write_u64_atomic(wrapper, 2, buffer.raw());
+            // SAFETY: wrapper is live, aligned, and fully initialized.
+            Ok(unsafe { TaggedValue::from_heap_ptr(pointer.as_ptr()) })
         })
     }
 
@@ -386,12 +392,19 @@ impl Vm {
         value: TaggedValue,
     ) -> Result<(), VmError> {
         let index = Self::list_index(index)?;
-        let _guard = self.stripe_write(list)?;
-        let layout = self.list_layout_unlocked(list)?;
-        if index >= layout.length {
-            return Err(VmError::InvalidIndex);
+        let buf = {
+            let _guard = self.stripe_write(list)?;
+            let layout = self.list_layout_unlocked(list)?;
+            if index >= layout.length {
+                return Err(VmError::InvalidIndex);
+            }
+            write_u64_atomic(layout.buffer, index, value.raw());
+            layout.buffer
+        };
+        // SAFETY: `buf` is a live managed `ListBuffer`; no safepoint occurred since the write.
+        unsafe {
+            self.write_barrier_slot(buf.cast::<u8>(), buf.add(index), value.raw());
         }
-        write_u64_atomic(layout.buffer, index, value.raw());
         Ok(())
     }
 
@@ -400,10 +413,37 @@ impl Vm {
         list: TaggedValue,
         value: TaggedValue,
     ) -> Result<(), VmError> {
+        // Fast path: in-place append when `len < cap`, bypassing `with_temporary_roots`.
+        let fast = {
+            let _guard = self.stripe_write(list)?;
+            let layout = self.list_layout_unlocked(list)?;
+            if layout.length == MAX_CAPACITY {
+                return Err(VmError::ObjectTooLarge);
+            }
+            if layout.length < layout.capacity {
+                write_u64_atomic(layout.buffer, layout.length, value.raw());
+                write_u64_atomic(
+                    layout.wrapper,
+                    0,
+                    TaggedValue::from_u64((layout.length + 1) as u64).raw(),
+                );
+                Some((layout.buffer, layout.length))
+            } else {
+                None
+            }
+        };
+        if let Some((buf, idx)) = fast {
+            // SAFETY: `buf` is a live managed `ListBuffer`; no safepoint since the write.
+            unsafe {
+                self.write_barrier_slot(buf.cast::<u8>(), buf.add(idx), value.raw());
+            }
+            return Ok(());
+        }
+
         let root = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(&[list, value], |vm| {
             loop {
-                let needed_cap = {
+                let (needed_cap, in_place) = {
                     let list = vm.worker_roots().temporary_values.borrow()[root];
                     let value = vm.worker_roots().temporary_values.borrow()[root + 1];
                     let _guard = vm.stripe_write(list)?;
@@ -418,14 +458,23 @@ impl Vm {
                             0,
                             TaggedValue::from_u64((layout.length + 1) as u64).raw(),
                         );
-                        return Ok(());
+                        (0, Some((layout.buffer, layout.length, value.raw())))
+                    } else {
+                        let cap = layout
+                            .capacity
+                            .checked_mul(2)
+                            .ok_or(VmError::ObjectTooLarge)?
+                            .clamp(4, MAX_CAPACITY);
+                        (cap, None)
                     }
-                    layout
-                        .capacity
-                        .checked_mul(2)
-                        .ok_or(VmError::ObjectTooLarge)?
-                        .clamp(4, MAX_CAPACITY)
                 };
+                if let Some((buf, idx, raw)) = in_place {
+                    // SAFETY: `buf` is a live managed `ListBuffer`; no safepoint since the write.
+                    unsafe {
+                        vm.write_barrier_slot(buf.cast::<u8>(), buf.add(idx), raw);
+                    }
+                    return Ok(());
+                }
 
                 // Allocate outside the stripe lock so GC safepoints never wait on stripe locks.
                 let buffer = vm.list_buffer(needed_cap)?;
@@ -435,44 +484,65 @@ impl Vm {
                 let list = vm.worker_roots().temporary_values.borrow()[root];
                 let value = vm.worker_roots().temporary_values.borrow()[root + 1];
                 let buffer = vm.worker_roots().temporary_values.borrow()[buf_slot];
-                let _guard = vm.stripe_write(list)?;
-                let old = vm.list_layout_unlocked(list)?;
-                if old.length == MAX_CAPACITY {
-                    return Err(VmError::ObjectTooLarge);
+                let outcome = {
+                    let _guard = vm.stripe_write(list)?;
+                    let old = vm.list_layout_unlocked(list)?;
+                    if old.length == MAX_CAPACITY {
+                        return Err(VmError::ObjectTooLarge);
+                    }
+                    if old.length < old.capacity {
+                        write_u64_atomic(old.buffer, old.length, value.raw());
+                        write_u64_atomic(
+                            old.wrapper,
+                            0,
+                            TaggedValue::from_u64((old.length + 1) as u64).raw(),
+                        );
+                        Some((true, old.buffer, old.length, old.wrapper, value.raw()))
+                    } else if old.length >= needed_cap {
+                        None
+                    } else {
+                        let pointer = buffer
+                            .as_heap_ptr()
+                            .ok_or(VmError::TypeError)?
+                            .cast_mut()
+                            .cast::<u64>();
+                        for i in 0..old.length {
+                            write_u64_atomic(pointer, i, read_u64_atomic(old.buffer, i));
+                        }
+                        write_u64_atomic(pointer, old.length, value.raw());
+                        write_u64_atomic(
+                            old.wrapper,
+                            0,
+                            TaggedValue::from_u64((old.length + 1) as u64).raw(),
+                        );
+                        write_u64_atomic(
+                            old.wrapper,
+                            1,
+                            TaggedValue::from_u64(needed_cap as u64).raw(),
+                        );
+                        write_u64_atomic(old.wrapper, 2, buffer.raw());
+                        Some((false, pointer, 0, old.wrapper, buffer.raw()))
+                    }
+                };
+                match outcome {
+                    Some((true, buf, idx, _, raw)) => {
+                        // SAFETY: `buf` is a live managed `ListBuffer`.
+                        unsafe {
+                            vm.write_barrier_slot(buf.cast::<u8>(), buf.add(idx), raw);
+                        }
+                        return Ok(());
+                    }
+                    Some((false, new_buf, _, wrapper, buf_raw)) => {
+                        // SAFETY: `new_buf` may be an LOS (`LargeTagged`) allocation receiving young
+                        // elements, and `wrapper[2]` was updated to point to `new_buf`.
+                        unsafe {
+                            vm.write_barrier_object(new_buf.cast::<u8>());
+                            vm.write_barrier_slot(wrapper.cast::<u8>(), wrapper.add(2), buf_raw);
+                        }
+                        return Ok(());
+                    }
+                    None => continue,
                 }
-                if old.length < old.capacity {
-                    write_u64_atomic(old.buffer, old.length, value.raw());
-                    write_u64_atomic(
-                        old.wrapper,
-                        0,
-                        TaggedValue::from_u64((old.length + 1) as u64).raw(),
-                    );
-                    return Ok(());
-                }
-                if old.length >= needed_cap {
-                    continue;
-                }
-                let pointer = buffer
-                    .as_heap_ptr()
-                    .ok_or(VmError::TypeError)?
-                    .cast_mut()
-                    .cast::<u64>();
-                for i in 0..old.length {
-                    write_u64_atomic(pointer, i, read_u64_atomic(old.buffer, i));
-                }
-                write_u64_atomic(pointer, old.length, value.raw());
-                write_u64_atomic(
-                    old.wrapper,
-                    0,
-                    TaggedValue::from_u64((old.length + 1) as u64).raw(),
-                );
-                write_u64_atomic(
-                    old.wrapper,
-                    1,
-                    TaggedValue::from_u64(needed_cap as u64).raw(),
-                );
-                write_u64_atomic(old.wrapper, 2, buffer.raw());
-                return Ok(());
             }
         })
     }
@@ -505,13 +575,19 @@ impl Vm {
             return Ok(copy);
         }
         let layout = self.list_layout_unlocked(copy)?;
-        let roots = self.worker_roots().temporary_values.borrow();
-        for offset in 0..length {
-            write_u64_atomic(
-                layout.buffer,
-                offset,
-                roots[root_base + start + offset].raw(),
-            );
+        {
+            let roots = self.worker_roots().temporary_values.borrow();
+            for offset in 0..length {
+                write_u64_atomic(
+                    layout.buffer,
+                    offset,
+                    roots[root_base + start + offset].raw(),
+                );
+            }
+        }
+        // SAFETY: if `layout.buffer` was allocated in LOS (`LargeTagged`), log any young refs stored.
+        unsafe {
+            self.write_barrier_object(layout.buffer.cast::<u8>());
         }
         Ok(copy)
     }
@@ -746,15 +822,21 @@ impl Vm {
                 return Ok(copy);
             }
             let layout = vm.list_layout_unlocked(copy)?;
-            let roots = vm.worker_roots().temporary_values.borrow();
-            for block in 0..count {
-                for offset in 0..len {
-                    write_u64_atomic(
-                        layout.buffer,
-                        block * len + offset,
-                        roots[elem_base + offset].raw(),
-                    );
+            {
+                let roots = vm.worker_roots().temporary_values.borrow();
+                for block in 0..count {
+                    for offset in 0..len {
+                        write_u64_atomic(
+                            layout.buffer,
+                            block * len + offset,
+                            roots[elem_base + offset].raw(),
+                        );
+                    }
                 }
+            }
+            // SAFETY: if `layout.buffer` was allocated in LOS (`LargeTagged`), log any young refs stored.
+            unsafe {
+                vm.write_barrier_object(layout.buffer.cast::<u8>());
             }
             Ok(copy)
         })
@@ -787,10 +869,19 @@ impl Vm {
         list: TaggedValue,
         value: TaggedValue,
     ) -> Result<(), VmError> {
-        let _guard = self.stripe_write(list)?;
-        let layout = self.list_layout_unlocked(list)?;
-        for index in 0..layout.length {
-            write_u64_atomic(layout.buffer, index, value.raw());
+        let filled_buf = {
+            let _guard = self.stripe_write(list)?;
+            let layout = self.list_layout_unlocked(list)?;
+            for index in 0..layout.length {
+                write_u64_atomic(layout.buffer, index, value.raw());
+            }
+            (layout.length > 0 && value.is_heap()).then_some(layout.buffer)
+        };
+        if let Some(buf) = filled_buf {
+            // SAFETY: `buf` is a live managed `ListBuffer`; single object barrier covers the fill.
+            unsafe {
+                self.write_barrier_object(buf.cast::<u8>());
+            }
         }
         Ok(())
     }
@@ -949,10 +1040,44 @@ impl Vm {
         value: TaggedValue,
     ) -> Result<(), VmError> {
         let index = Self::list_index(index)?;
+        // Fast path: in-place insert when `len < cap`, bypassing `with_temporary_roots`.
+        let fast = {
+            let _guard = self.stripe_write(list)?;
+            let layout = self.list_layout_unlocked(list)?;
+            if index > layout.length {
+                return Err(VmError::InvalidIndex);
+            }
+            if layout.length == MAX_CAPACITY {
+                return Err(VmError::ObjectTooLarge);
+            }
+            if layout.length < layout.capacity {
+                for cursor in (index..layout.length).rev() {
+                    let prev = read_u64_atomic(layout.buffer, cursor);
+                    write_u64_atomic(layout.buffer, cursor + 1, prev);
+                }
+                write_u64_atomic(layout.buffer, index, value.raw());
+                write_u64_atomic(
+                    layout.wrapper,
+                    0,
+                    TaggedValue::from_u64((layout.length + 1) as u64).raw(),
+                );
+                Some(layout.buffer)
+            } else {
+                None
+            }
+        };
+        if let Some(buf) = fast {
+            // SAFETY: `buf` is a live managed `ListBuffer`; no safepoint since the write.
+            unsafe {
+                self.write_barrier_slot(buf.cast::<u8>(), buf.add(index), value.raw());
+            }
+            return Ok(());
+        }
+
         let root = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(&[list, value], |vm| {
             loop {
-                let needed_cap = {
+                let (needed_cap, in_place) = {
                     let list = vm.worker_roots().temporary_values.borrow()[root];
                     let value = vm.worker_roots().temporary_values.borrow()[root + 1];
                     let _guard = vm.stripe_write(list)?;
@@ -974,14 +1099,23 @@ impl Vm {
                             0,
                             TaggedValue::from_u64((layout.length + 1) as u64).raw(),
                         );
-                        return Ok(());
+                        (0, Some((layout.buffer, value.raw())))
+                    } else {
+                        let cap = layout
+                            .capacity
+                            .checked_mul(2)
+                            .ok_or(VmError::ObjectTooLarge)?
+                            .clamp(4, MAX_CAPACITY);
+                        (cap, None)
                     }
-                    layout
-                        .capacity
-                        .checked_mul(2)
-                        .ok_or(VmError::ObjectTooLarge)?
-                        .clamp(4, MAX_CAPACITY)
                 };
+                if let Some((buf, raw)) = in_place {
+                    // SAFETY: `buf` is a live managed `ListBuffer`.
+                    unsafe {
+                        vm.write_barrier_slot(buf.cast::<u8>(), buf.add(index), raw);
+                    }
+                    return Ok(());
+                }
 
                 let buffer = vm.list_buffer(needed_cap)?;
                 let buf_slot = vm.worker_roots().temporary_values.borrow().len();
@@ -990,54 +1124,75 @@ impl Vm {
                 let list = vm.worker_roots().temporary_values.borrow()[root];
                 let value = vm.worker_roots().temporary_values.borrow()[root + 1];
                 let buffer = vm.worker_roots().temporary_values.borrow()[buf_slot];
-                let _guard = vm.stripe_write(list)?;
-                let old = vm.list_layout_unlocked(list)?;
-                if index > old.length {
-                    return Err(VmError::InvalidIndex);
-                }
-                if old.length == MAX_CAPACITY {
-                    return Err(VmError::ObjectTooLarge);
-                }
-                if old.length < old.capacity {
-                    for cursor in (index..old.length).rev() {
-                        let prev = read_u64_atomic(old.buffer, cursor);
-                        write_u64_atomic(old.buffer, cursor + 1, prev);
+                let outcome = {
+                    let _guard = vm.stripe_write(list)?;
+                    let old = vm.list_layout_unlocked(list)?;
+                    if index > old.length {
+                        return Err(VmError::InvalidIndex);
                     }
-                    write_u64_atomic(old.buffer, index, value.raw());
-                    write_u64_atomic(
-                        old.wrapper,
-                        0,
-                        TaggedValue::from_u64((old.length + 1) as u64).raw(),
-                    );
-                    return Ok(());
+                    if old.length == MAX_CAPACITY {
+                        return Err(VmError::ObjectTooLarge);
+                    }
+                    if old.length < old.capacity {
+                        for cursor in (index..old.length).rev() {
+                            let prev = read_u64_atomic(old.buffer, cursor);
+                            write_u64_atomic(old.buffer, cursor + 1, prev);
+                        }
+                        write_u64_atomic(old.buffer, index, value.raw());
+                        write_u64_atomic(
+                            old.wrapper,
+                            0,
+                            TaggedValue::from_u64((old.length + 1) as u64).raw(),
+                        );
+                        Some((true, old.buffer, old.wrapper, value.raw()))
+                    } else if old.length >= needed_cap {
+                        None
+                    } else {
+                        let pointer = buffer
+                            .as_heap_ptr()
+                            .ok_or(VmError::TypeError)?
+                            .cast_mut()
+                            .cast::<u64>();
+                        for i in 0..index {
+                            write_u64_atomic(pointer, i, read_u64_atomic(old.buffer, i));
+                        }
+                        write_u64_atomic(pointer, index, value.raw());
+                        for i in index..old.length {
+                            write_u64_atomic(pointer, i + 1, read_u64_atomic(old.buffer, i));
+                        }
+                        write_u64_atomic(
+                            old.wrapper,
+                            0,
+                            TaggedValue::from_u64((old.length + 1) as u64).raw(),
+                        );
+                        write_u64_atomic(
+                            old.wrapper,
+                            1,
+                            TaggedValue::from_u64(needed_cap as u64).raw(),
+                        );
+                        write_u64_atomic(old.wrapper, 2, buffer.raw());
+                        Some((false, pointer, old.wrapper, buffer.raw()))
+                    }
+                };
+                match outcome {
+                    Some((true, buf, _, raw)) => {
+                        // SAFETY: `buf` is a live managed `ListBuffer`.
+                        unsafe {
+                            vm.write_barrier_slot(buf.cast::<u8>(), buf.add(index), raw);
+                        }
+                        return Ok(());
+                    }
+                    Some((false, new_buf, wrapper, buf_raw)) => {
+                        // SAFETY: `new_buf` may be an LOS (`LargeTagged`) allocation receiving young
+                        // elements, and `wrapper[2]` was updated to point to `new_buf`.
+                        unsafe {
+                            vm.write_barrier_object(new_buf.cast::<u8>());
+                            vm.write_barrier_slot(wrapper.cast::<u8>(), wrapper.add(2), buf_raw);
+                        }
+                        return Ok(());
+                    }
+                    None => continue,
                 }
-                if old.length >= needed_cap {
-                    continue;
-                }
-                let pointer = buffer
-                    .as_heap_ptr()
-                    .ok_or(VmError::TypeError)?
-                    .cast_mut()
-                    .cast::<u64>();
-                for i in 0..index {
-                    write_u64_atomic(pointer, i, read_u64_atomic(old.buffer, i));
-                }
-                write_u64_atomic(pointer, index, value.raw());
-                for i in index..old.length {
-                    write_u64_atomic(pointer, i + 1, read_u64_atomic(old.buffer, i));
-                }
-                write_u64_atomic(
-                    old.wrapper,
-                    0,
-                    TaggedValue::from_u64((old.length + 1) as u64).raw(),
-                );
-                write_u64_atomic(
-                    old.wrapper,
-                    1,
-                    TaggedValue::from_u64(needed_cap as u64).raw(),
-                );
-                write_u64_atomic(old.wrapper, 2, buffer.raw());
-                return Ok(());
             }
         })
     }
@@ -1618,5 +1773,192 @@ mod tests {
         }));
         assert!(result.is_err());
         assert_eq!(*vm.worker_roots().temporary_values.borrow(), baseline);
+    }
+
+    #[test]
+    fn write_barriers_preserve_young_objects_stored_in_mature_containers_and_los() {
+        let mut vm = make_vm();
+        let box_ty = vm.type_pool_write().register(type_pool::TypeInfo {
+            kind: type_pool::TypeKind::Struct {
+                name: str_interner::intern("BoxCell"),
+                fields: vec![type_pool::FieldInfo {
+                    name: str_interner::intern("val"),
+                    ty: type_pool::Intrinsic::Any.type_index(),
+                    offset: 0,
+                    has_default: false,
+                }],
+            },
+            type_id: type_pool::TypeId(888, 1),
+            size: 8,
+            align: 8,
+        });
+
+        // Helper: allocate short-lived garbage until at least one automatic (nursery) GC occurs.
+        let trigger_auto_gc = |vm: &mut Vm| {
+            let before = vm.completed_collections();
+            let junk = "x".repeat(4096);
+            for _ in 0..8192 {
+                let _ = vm.alloc_string(&junk).unwrap();
+                if vm.completed_collections() > before {
+                    break;
+                }
+            }
+            assert!(
+                vm.completed_collections() > before,
+                "expected automatic GC to fire during allocation pressure"
+            );
+        };
+
+        // Allocate all containers that we want to promote to mature.
+        let list_small = vm.new_list(4).unwrap();
+        let list_grow = vm.new_list(0).unwrap();
+        let list_los = vm.new_list(2048).unwrap(); // > 8192 bytes -> LOS / LargeTagged!
+        let map_small = vm.new_map(4).unwrap();
+        let map_grow = vm.new_map(0).unwrap();
+        let bytes_obj = vm.alloc_bytes_from_slice(b"hello").unwrap();
+        let struct_obj = {
+            let ptr = unsafe { vm.worker.heap.alloc_object(box_ty, 1) }.unwrap();
+            unsafe {
+                ptr.as_ptr().cast::<u64>().write(TaggedValue::UNIT.raw());
+                TaggedValue::from_heap_ptr(ptr.as_ptr())
+            }
+        };
+
+        let base = vm.worker_roots().temporary_values.borrow().len();
+        vm.with_temporary_roots(
+            &[
+                list_small, list_grow, list_los, map_small, map_grow, bytes_obj, struct_obj,
+            ],
+            |vm| {
+                // Promote all 7 containers to mature via an automatic GC.
+                trigger_auto_gc(vm);
+
+                // Now store brand-new YOUNG objects into every mature container, without keeping
+                // any separate root for those young objects!
+                let young_field = vm.alloc_string("young-struct-field")?;
+                let struct_obj = vm.worker_roots().temporary_values.borrow()[base + 6];
+                vm.store_field_value(struct_obj, 0, young_field)?;
+
+                let young_set = vm.alloc_string("young-list-set")?;
+                let list_small = vm.worker_roots().temporary_values.borrow()[base];
+                vm.list_set(list_small, TaggedValue::from_u64(0), young_set)?;
+
+                let young_fill = vm.alloc_string("young-list-fill")?;
+                let list_los = vm.worker_roots().temporary_values.borrow()[base + 2];
+                vm.list_fill(list_los, young_fill)?;
+
+                let young_insert = vm.alloc_string("young-list-insert")?;
+                let list_small = vm.worker_roots().temporary_values.borrow()[base];
+                vm.list_insert(list_small, TaggedValue::from_u64(1), young_insert)?;
+
+                // Push into mature `list_grow` across growth boundary (including >1024 LOS grow).
+                for i in 0..1100 {
+                    let s = vm.alloc_string(&format!("grow-elem-{i}"))?;
+                    let list_grow = vm.worker_roots().temporary_values.borrow()[base + 1];
+                    vm.list_push(list_grow, s)?;
+                }
+
+                // Insert young key+value into mature `map_small` and grow `map_grow` into LOS (>256 buckets = >1024 words).
+                let mk = vm.alloc_string("young-map-key")?;
+                let mk_slot = vm.worker_roots().temporary_values.borrow().len();
+                vm.worker_roots().temporary_values.borrow_mut().push(mk);
+                let mv = vm.alloc_string("young-map-val")?;
+                let mk = vm.worker_roots().temporary_values.borrow()[mk_slot];
+                let map_small = vm.worker_roots().temporary_values.borrow()[base + 3];
+                vm.map_set(map_small, mk, mv)?;
+                vm.worker_roots().temporary_values.borrow_mut().pop();
+
+                for i in 0..320 {
+                    let k = vm.alloc_string(&format!("k-{i}"))?;
+                    let k_slot = vm.worker_roots().temporary_values.borrow().len();
+                    vm.worker_roots().temporary_values.borrow_mut().push(k);
+                    let v = vm.alloc_string(&format!("v-{i}"))?;
+                    let k = vm.worker_roots().temporary_values.borrow()[k_slot];
+                    let map_grow = vm.worker_roots().temporary_values.borrow()[base + 4];
+                    vm.map_set(map_grow, k, v)?;
+                    vm.worker_roots().temporary_values.borrow_mut().pop();
+                }
+
+                // Trigger `ensure_bytes_unique` on mature `bytes_obj` so wrapper[3] points to a new young buffer.
+                let bytes_obj = vm.worker_roots().temporary_values.borrow()[base + 5];
+                vm.bytes_extend(bytes_obj, bytes_obj)?;
+                for _ in 0..32 {
+                    let bytes_obj = vm.worker_roots().temporary_values.borrow()[base + 5];
+                    vm.bytes_push(bytes_obj, b'!')?;
+                }
+
+                // Force multiple automatic nursery GCs to verify zero dangling/reclaimed young edges!
+                trigger_auto_gc(vm);
+                trigger_auto_gc(vm);
+
+                // Verify every single stored young value survived intact.
+                let struct_obj = vm.worker_roots().temporary_values.borrow()[base + 6];
+                let got_field = vm.load_field_value(struct_obj, 0)?;
+                assert_eq!(
+                    crate::builtin_ctx::heap_string_to_owned(got_field).as_deref(),
+                    Some("young-struct-field")
+                );
+
+                let list_small = vm.worker_roots().temporary_values.borrow()[base];
+                assert_eq!(
+                    crate::builtin_ctx::heap_string_to_owned(
+                        vm.list_get(list_small, TaggedValue::from_u64(0))?
+                    )
+                    .as_deref(),
+                    Some("young-list-set")
+                );
+                assert_eq!(
+                    crate::builtin_ctx::heap_string_to_owned(
+                        vm.list_get(list_small, TaggedValue::from_u64(1))?
+                    )
+                    .as_deref(),
+                    Some("young-list-insert")
+                );
+
+                let list_los = vm.worker_roots().temporary_values.borrow()[base + 2];
+                assert_eq!(
+                    crate::builtin_ctx::heap_string_to_owned(
+                        vm.list_get(list_los, TaggedValue::from_u64(2047))?
+                    )
+                    .as_deref(),
+                    Some("young-list-fill")
+                );
+
+                let list_grow = vm.worker_roots().temporary_values.borrow()[base + 1];
+                assert_eq!(vm.list_len(list_grow)?, 1100);
+                for idx in [0usize, 500, 1099] {
+                    let val = vm.list_get(list_grow, TaggedValue::from_u64(idx as u64))?;
+                    assert_eq!(
+                        crate::builtin_ctx::heap_string_to_owned(val).as_deref(),
+                        Some(format!("grow-elem-{idx}").as_str())
+                    );
+                }
+
+                let lookup_k = vm.alloc_string("young-map-key")?;
+                let map_small = vm.worker_roots().temporary_values.borrow()[base + 3];
+                let got_mv = vm.map_get(map_small, lookup_k)?;
+                assert_eq!(
+                    crate::builtin_ctx::heap_string_to_owned(got_mv).as_deref(),
+                    Some("young-map-val")
+                );
+
+                for idx in [0usize, 150, 319] {
+                    let lk = vm.alloc_string(&format!("k-{idx}"))?;
+                    let map_grow = vm.worker_roots().temporary_values.borrow()[base + 4];
+                    let got = vm.map_get(map_grow, lk)?;
+                    assert_eq!(
+                        crate::builtin_ctx::heap_string_to_owned(got).as_deref(),
+                        Some(format!("v-{idx}").as_str())
+                    );
+                }
+
+                let bytes_obj = vm.worker_roots().temporary_values.borrow()[base + 5];
+                assert_eq!(vm.bytes_len(bytes_obj)?, 10 + 32);
+                let expected = format!("hellohello{}", "!".repeat(32));
+                assert_eq!(vm.bytes_layout(bytes_obj)?.as_slice(), expected.as_bytes());
+                Ok(())
+            },
+        )
+        .unwrap();
     }
 }

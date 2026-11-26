@@ -190,9 +190,13 @@ impl Vm {
         let root = self.worker_roots().temporary_values.borrow().len();
         self.with_temporary_roots(&[payload], |vm| {
             // SAFETY: converted payload is rooted; no safepoint occurs between
-            // allocation, complete initialization and returned publication.
-            let pointer = unsafe { vm.worker.heap.alloc_error_envelope(target) }
-                .ok_or(VmError::OutOfMemory)?;
+            // allocation, complete initialization of all 3 words, and returned publication.
+            let pointer = unsafe {
+                vm.worker
+                    .heap
+                    .alloc_with_role_uninit(target, 3, PayloadRole::ErrorEnvelope)
+            }
+            .ok_or(VmError::OutOfMemory)?;
             let payload = vm.worker_roots().temporary_values.borrow()[root];
             let base = pointer.as_ptr().cast::<u64>();
             write_u64_atomic(base, 0, tag.hi());

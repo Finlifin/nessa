@@ -226,11 +226,14 @@ impl Vm {
 
     fn alloc_continuation_wrapper(&mut self, handle: ContinuationId) -> Option<TaggedValue> {
         // SAFETY: the caller holds an operation and publishes the initialized
-        // wrapper before the next safe point or operation exit.
+        // wrapper before the next safe point or operation exit; payload is a single
+        // immediate handle word (`ScanKind::Leaf`).
         let pointer = unsafe {
-            self.worker
-                .heap
-                .alloc_object(Intrinsic::Continuation.type_index(), 1)?
+            self.worker.heap.alloc_object_with_scan_uninit(
+                Intrinsic::Continuation.type_index(),
+                1,
+                gc::ScanKind::Leaf,
+            )?
         };
         let payload = TaggedValue::from_u64(handle.as_u64()).raw();
         // SAFETY: the freshly allocated, 8-byte aligned payload has one u64 word.

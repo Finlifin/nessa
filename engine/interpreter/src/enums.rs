@@ -1,6 +1,6 @@
 //! Checked nominal enum descriptors and tagged variant payloads.
 
-use gc::{MAX_LARGE_TAGGED_WORDS, ObjectHeader};
+use gc::{MAX_LARGE_TAGGED_WORDS, ObjectHeader, ScanKind};
 use runtime::TaggedValue;
 use str_interner::StrId;
 use type_pool::{FieldInfo, TypeIndex, TypeKind};
@@ -125,24 +125,41 @@ impl Vm {
                 vm.worker_roots().temporary_values.borrow_mut()[root + index] = converted;
             }
             let tag = vm.enum_constant(descriptor.ty, variant)?;
-            // SAFETY: every converted field occupies an updateable root. The
-            // complete fresh object is initialized before another allocation.
+            let field_types: Vec<TypeIndex> = descriptor.fields.iter().map(|f| f.ty).collect();
+            let scan_kind = if vm.all_types_strictly_leaf(&field_types) {
+                ScanKind::Leaf
+            } else {
+                ScanKind::SkipFirstWord
+            };
+            // SAFETY: every converted field occupies an updateable root. All `descriptor.words`
+            // slots (word 0 tag + fields/UNIT padding) are initialized before another allocation.
             let payload = unsafe {
-                vm.worker
-                    .heap
-                    .alloc_tagged_words(descriptor.ty, descriptor.words)
+                vm.worker.heap.alloc_tagged_words_with_scan(
+                    descriptor.ty,
+                    descriptor.words,
+                    scan_kind,
+                    true,
+                )
             }
             .ok_or(VmError::OutOfMemory)?;
-            let roots = vm.worker_roots().temporary_values.borrow();
-            let base = payload.as_ptr().cast::<u64>();
-            write_u64_atomic(base, 0, tag.raw());
-            for index in 1..descriptor.words {
-                let value = if index <= descriptor.fields.len() {
-                    roots[root + index - 1]
-                } else {
-                    TaggedValue::UNIT
-                };
-                write_u64_atomic(base, index, value.raw());
+            {
+                let roots = vm.worker_roots().temporary_values.borrow();
+                let base = payload.as_ptr().cast::<u64>();
+                write_u64_atomic(base, 0, tag.raw());
+                for index in 1..descriptor.words {
+                    let value = if index <= descriptor.fields.len() {
+                        roots[root + index - 1]
+                    } else {
+                        TaggedValue::UNIT
+                    };
+                    write_u64_atomic(base, index, value.raw());
+                }
+            }
+            if scan_kind != ScanKind::Leaf {
+                // SAFETY: if allocated in LOS (mature/unlogged under StickyImmix), log any young refs.
+                unsafe {
+                    vm.write_barrier_object(payload.as_ptr());
+                }
             }
             // SAFETY: `payload` is fully initialized.
             Ok(unsafe { TaggedValue::from_heap_ptr(payload.as_ptr()) })

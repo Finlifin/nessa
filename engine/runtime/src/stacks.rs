@@ -101,6 +101,57 @@ impl StackContext {
             visit(&mut handler.closure_env);
         }
     }
+
+    /// Visit only heap-tagged `TaggedValue` slots owned by this stack segment, bounding
+    /// active register scanning to `register_bound.min(GP_REGISTER_COUNT)`.
+    pub fn visit_heap_slots_mut(
+        &mut self,
+        register_bound: usize,
+        mut visit: impl FnMut(&mut TaggedValue),
+    ) {
+        if let Some(state) = &mut self.display_state {
+            for slot in &mut state.ancestors {
+                if slot.is_heap() {
+                    visit(slot);
+                }
+            }
+        }
+        let reg_limit = register_bound.min(crate::GP_REGISTER_COUNT);
+        for slot in &mut self.registers.regs[..reg_limit] {
+            if slot.is_heap() {
+                visit(slot);
+            }
+        }
+        for slot in &mut self.local_slots {
+            if slot.is_heap() {
+                visit(slot);
+            }
+        }
+        for frame in &mut self.call_stack {
+            if let Some(state) = &mut frame.display_state {
+                for slot in &mut state.ancestors {
+                    if slot.is_heap() {
+                        visit(slot);
+                    }
+                }
+            }
+            for (_, slot) in &mut frame.saved_regs {
+                if slot.is_heap() {
+                    visit(slot);
+                }
+            }
+            for slot in &mut frame.local_slots {
+                if slot.is_heap() {
+                    visit(slot);
+                }
+            }
+        }
+        for handler in &mut self.handler_stack {
+            if handler.closure_env.is_heap() {
+                visit(&mut handler.closure_env);
+            }
+        }
+    }
 }
 
 /// Owns a pool slot and returns it exactly once, including during task drop.
