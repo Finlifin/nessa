@@ -743,6 +743,7 @@ impl Heap {
         type_index: TypeIndex,
         payload_words: u16,
     ) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds mutator session and root publication invariants.
         unsafe {
             self.alloc_with_role_and_scan(
                 type_index,
@@ -762,6 +763,7 @@ impl Heap {
         type_index: TypeIndex,
         payload_words: u16,
     ) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds mutator/root and initialization invariants.
         unsafe {
             self.alloc_with_role_and_scan(
                 type_index,
@@ -782,6 +784,7 @@ impl Heap {
         payload_words: u16,
         scan_kind: ScanKind,
     ) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds mutator/root and `scan_kind` invariants.
         unsafe {
             self.alloc_with_role_and_scan(
                 type_index,
@@ -802,6 +805,7 @@ impl Heap {
         payload_words: u16,
         scan_kind: ScanKind,
     ) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds mutator/root, `scan_kind`, and initialization invariants.
         unsafe {
             self.alloc_with_role_and_scan(
                 type_index,
@@ -822,6 +826,7 @@ impl Heap {
         payload_words: u16,
         role: PayloadRole,
     ) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds mutator/root, role, and initialization invariants.
         unsafe {
             self.alloc_with_role_and_scan(
                 type_index,
@@ -846,12 +851,14 @@ impl Heap {
         let mut header =
             ObjectHeader::new_with_stripe_and_scan(type_index, payload_words, stripe, scan_kind);
         header.gc_meta |= (role as u32) << 19;
+        // SAFETY: caller upholds mutator/root invariants; header matches `payload_bytes`.
         unsafe { self.alloc_raw_object(header, payload_bytes) }
     }
 
     /// # Safety
     /// Caller holds a mutator operation and initializes the 3-word Error envelope before safepoint.
     pub unsafe fn alloc_error_envelope(&mut self, type_index: TypeIndex) -> Option<NonNull<u8>> {
+        // SAFETY: role is stamped in header prior to publication.
         unsafe {
             self.alloc_with_role_and_scan(
                 type_index,
@@ -873,6 +880,7 @@ impl Heap {
         let payload_words = byte_len.checked_add(7)? / 8;
         let header = ObjectHeader::new_byte_buffer(type_index, payload_words)?;
         let payload_bytes = payload_words.checked_mul(8)?;
+        // SAFETY: caller upholds mutator/root invariants; header matches `payload_bytes`.
         unsafe { self.alloc_raw_object(header, payload_bytes) }
     }
 
@@ -883,6 +891,7 @@ impl Heap {
         type_index: TypeIndex,
         byte_len: usize,
     ) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds mutator/root and initialization invariants.
         unsafe { self.alloc_byte_buffer(type_index, byte_len) }
     }
 
@@ -894,6 +903,7 @@ impl Heap {
         type_index: TypeIndex,
         payload_words: usize,
     ) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds mutator/root invariants.
         unsafe {
             self.alloc_tagged_words_with_scan(type_index, payload_words, ScanKind::AllTagged, false)
         }
@@ -906,6 +916,7 @@ impl Heap {
         type_index: TypeIndex,
         payload_words: usize,
     ) -> Option<NonNull<u8>> {
+        // SAFETY: caller upholds mutator/root and initialization invariants.
         unsafe {
             self.alloc_tagged_words_with_scan(type_index, payload_words, ScanKind::AllTagged, true)
         }
@@ -921,6 +932,7 @@ impl Heap {
         uninit: bool,
     ) -> Option<NonNull<u8>> {
         if let Ok(small_words) = u16::try_from(payload_words) {
+            // SAFETY: caller upholds mutator/root, `scan_kind`, and initialization invariants.
             return unsafe {
                 self.alloc_with_role_and_scan(
                     type_index,
@@ -946,6 +958,7 @@ impl Heap {
         let stripe = self.next_stripe();
         let header =
             ObjectHeader::new_large_tagged_with_stripe_and_scan(type_index, stripe, scan_kind);
+        // SAFETY: `block_ptr` owns `total_size >= header_offset` 8-byte aligned writable bytes.
         let payload_ptr = unsafe {
             block_ptr.cast::<u64>().write(payload_words as u64);
             block_ptr
@@ -973,6 +986,7 @@ impl Heap {
         if offset.checked_add(len)? > handle.capacity() {
             return None;
         }
+        // SAFETY: caller upholds mutator/root invariants; shell words are populated immediately below.
         let ptr = unsafe {
             self.alloc_with_role_and_scan(
                 type_index,
@@ -983,6 +997,7 @@ impl Heap {
             )?
         };
         let words = ptr.as_ptr().cast::<u64>();
+        // SAFETY: `ptr` owns `EXTERNAL_RC_SHELL_WORDS` (3) aligned `u64` words; `register_shell` writes word 0.
         unsafe {
             words.add(1).write(offset as u64);
             words.add(2).write(len as u64);
@@ -1003,6 +1018,7 @@ impl Heap {
                 return None;
             }
             let block_ptr = addr as *mut u8;
+            // SAFETY: `block_ptr` owns `total_size` pre-zeroed 8-byte aligned bytes in an Immix-style block.
             let payload_ptr = unsafe {
                 block_ptr.cast::<ObjectHeader>().write(header);
                 block_ptr.add(ObjectHeader::SIZE)
@@ -1014,10 +1030,12 @@ impl Heap {
         }
 
         let layout = Layout::from_size_align(total_size, 8).ok()?;
+        // SAFETY: `total_size > LARGE_OBJECT_THRESHOLD > 0` and alignment is 8.
         let block_ptr = unsafe { alloc_zeroed(layout) };
         if block_ptr.is_null() {
             return None;
         }
+        // SAFETY: `block_ptr` owns `total_size` 8-byte aligned zeroed bytes.
         let payload_ptr = unsafe {
             block_ptr.cast::<ObjectHeader>().write(header);
             block_ptr.add(ObjectHeader::SIZE)

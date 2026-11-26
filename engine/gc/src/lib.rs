@@ -1260,6 +1260,7 @@ mod unix_mmtk {
                 let cursor = bp.cursor;
                 let new_cursor_raw = cursor.as_usize().wrapping_add(total_size);
                 if new_cursor_raw <= bp.limit.as_usize() && new_cursor_raw > cursor.as_usize() {
+                    // SAFETY: `new_cursor_raw` lies within `(cursor, bp.limit]` in the active bump block.
                     bp.cursor = unsafe { Address::from_usize(new_cursor_raw) };
                     return cursor;
                 }
@@ -1314,6 +1315,7 @@ mod unix_mmtk {
             type_index: TypeIndex,
             payload_words: u16,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root and initialization invariants.
             unsafe {
                 self.alloc_with_role_and_scan(
                     type_index,
@@ -1336,6 +1338,7 @@ mod unix_mmtk {
             payload_words: u16,
             scan_kind: ScanKind,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root and `scan_kind` invariants.
             unsafe {
                 self.alloc_with_role_and_scan(
                     type_index,
@@ -1358,6 +1361,7 @@ mod unix_mmtk {
             payload_words: u16,
             scan_kind: ScanKind,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root, `scan_kind`, and initialization invariants.
             unsafe {
                 self.alloc_with_role_and_scan(
                     type_index,
@@ -1380,6 +1384,7 @@ mod unix_mmtk {
             payload_words: u16,
             role: PayloadRole,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root, role, and initialization invariants.
             unsafe {
                 self.alloc_with_role_and_scan(
                     type_index,
@@ -1467,10 +1472,12 @@ mod unix_mmtk {
             unsafe { std::ptr::write(addr.to_mut_ptr::<ObjectHeader>(), header) };
             let payload_addr = addr + ObjectHeader::SIZE;
             if !uninit && payload_bytes > 0 {
+                // SAFETY: `payload_addr` points to `payload_bytes` freshly allocated writable bytes.
                 unsafe {
                     std::ptr::write_bytes(payload_addr.to_mut_ptr::<u8>(), 0, payload_bytes);
                 }
             }
+            // SAFETY: `payload_addr` is non-zero and 8-byte aligned (header is 16 bytes).
             let objref = unsafe { ObjectReference::from_raw_address_unchecked(payload_addr) };
             mmtk::memory_manager::post_alloc(
                 &mut *self.mutator,
@@ -1491,6 +1498,7 @@ mod unix_mmtk {
             &mut self,
             type_index: TypeIndex,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root invariants; role is stamped prior to publication.
             unsafe {
                 self.alloc_with_role_and_scan(
                     type_index,
@@ -1509,6 +1517,7 @@ mod unix_mmtk {
             type_index: TypeIndex,
             byte_len: usize,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root invariants.
             unsafe { self.alloc_byte_buffer_inner(type_index, byte_len, false) }
         }
 
@@ -1521,6 +1530,7 @@ mod unix_mmtk {
             type_index: TypeIndex,
             byte_len: usize,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root and initialization invariants.
             unsafe { self.alloc_byte_buffer_inner(type_index, byte_len, true) }
         }
 
@@ -1540,6 +1550,7 @@ mod unix_mmtk {
                 if addr.is_zero() {
                     return None;
                 }
+                // SAFETY: `addr` owns `total_size` pre-zeroed 8-byte aligned bytes.
                 unsafe { std::ptr::write(addr.to_mut_ptr::<ObjectHeader>(), header) };
                 let payload_addr = addr + ObjectHeader::SIZE;
                 self.record_small_alloc_bytes(total_size);
@@ -1554,13 +1565,16 @@ mod unix_mmtk {
             if addr.is_zero() {
                 return None;
             }
+            // SAFETY: `addr` owns `total_size` 8-byte aligned writable bytes in LOS.
             unsafe { std::ptr::write(addr.to_mut_ptr::<ObjectHeader>(), header) };
             let payload_addr = addr + ObjectHeader::SIZE;
             if !uninit && payload_bytes > 0 {
+                // SAFETY: `payload_addr` points to `payload_bytes` freshly allocated writable bytes.
                 unsafe {
                     std::ptr::write_bytes(payload_addr.to_mut_ptr::<u8>(), 0, payload_bytes);
                 }
             }
+            // SAFETY: `payload_addr` is non-zero and 8-byte aligned.
             let objref = unsafe { ObjectReference::from_raw_address_unchecked(payload_addr) };
             mmtk::memory_manager::post_alloc(
                 &mut *self.mutator,
@@ -1586,6 +1600,7 @@ mod unix_mmtk {
             type_index: TypeIndex,
             payload_words: usize,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root invariants.
             unsafe {
                 self.alloc_tagged_words_inner(type_index, payload_words, ScanKind::AllTagged, false)
             }
@@ -1600,6 +1615,7 @@ mod unix_mmtk {
             type_index: TypeIndex,
             payload_words: usize,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root and initialization invariants.
             unsafe {
                 self.alloc_tagged_words_inner(type_index, payload_words, ScanKind::AllTagged, true)
             }
@@ -1616,6 +1632,7 @@ mod unix_mmtk {
             scan_kind: ScanKind,
             uninit: bool,
         ) -> Option<NonNull<u8>> {
+            // SAFETY: caller upholds mutator/root, `scan_kind`, and initialization invariants.
             unsafe { self.alloc_tagged_words_inner(type_index, payload_words, scan_kind, uninit) }
         }
 
@@ -1627,6 +1644,7 @@ mod unix_mmtk {
             uninit: bool,
         ) -> Option<NonNull<u8>> {
             if let Ok(small_words) = u16::try_from(payload_words) {
+                // SAFETY: caller upholds mutator/root, `scan_kind`, and initialization invariants.
                 return unsafe {
                     self.alloc_with_role_and_scan(
                         type_index,
@@ -1743,6 +1761,7 @@ mod unix_mmtk {
             if unsafe { !side_log_bit_is_unlogged(src_addr) } {
                 return;
             }
+            // SAFETY: caller upholds live object, slot, and active mutator invariants.
             unsafe { self.write_barrier_post_slow(src_payload, slot, target_raw) };
         }
 
@@ -1754,14 +1773,17 @@ mod unix_mmtk {
             slot: *mut u64,
             target_raw: u64,
         ) {
+            // SAFETY: `src_payload` is a non-null 8-byte aligned managed object payload.
             let src = unsafe {
                 ObjectReference::from_raw_address_unchecked(Address::from_usize(
                     src_payload as usize,
                 ))
             };
+            // SAFETY: `target_raw` is a heap-tagged address checked by `write_barrier_post`.
             let target = ObjectReference::from_raw_address(unsafe {
                 Address::from_usize(target_raw as usize)
             });
+            // SAFETY: `slot` is an aligned 8-byte slot inside `src_payload`.
             let nessa_slot = unsafe { NessaSlot::from_raw_ptr(slot.cast_const()) };
             self.mutator
                 .barrier()
@@ -1782,6 +1804,7 @@ mod unix_mmtk {
             if unsafe { !side_log_bit_is_unlogged(src_addr) } {
                 return;
             }
+            // SAFETY: caller guarantees `src_payload` is a live managed object payload.
             unsafe { self.write_barrier_slow(src_payload) };
         }
 
@@ -1795,6 +1818,7 @@ mod unix_mmtk {
             if !self.needs_write_barrier {
                 return;
             }
+            // SAFETY: `src_payload` is a non-null 8-byte aligned managed object payload.
             let src = unsafe {
                 ObjectReference::from_raw_address_unchecked(Address::from_usize(
                     src_payload as usize,
@@ -2021,8 +2045,8 @@ pub use unix_mmtk::{
 /// Supported MMTk garbage collector plans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GcPlan {
-    StickyImmix,
     #[default]
+    StickyImmix,
     Immix,
 }
 
@@ -2086,7 +2110,7 @@ impl Default for GcConfig {
     fn default() -> Self {
         Self {
             heap_size: 0,
-            plan: GcPlan::Immix,
+            plan: GcPlan::StickyImmix,
             gc_threads: 0,
         }
     }
@@ -2212,10 +2236,12 @@ mod tests {
     fn gc_flags_default_and_plan_parsing() {
         let flags = GcFlags::new();
         assert!(!flags.should_yield());
+        assert_eq!(GcPlan::default(), GcPlan::StickyImmix);
         assert_eq!(GcPlan::from("Immix"), GcPlan::Immix);
+        assert_eq!(GcPlan::from("immix"), GcPlan::Immix);
         assert_eq!(GcPlan::from("sticky_immix"), GcPlan::StickyImmix);
         assert_eq!(GcPlan::from("StickyImmix".to_string()), GcPlan::StickyImmix);
-        assert_eq!(GcConfig::default().plan, GcPlan::Immix);
+        assert_eq!(GcConfig::default().plan, GcPlan::StickyImmix);
         assert_eq!(GcConfig::default().heap_size, 0);
     }
 
