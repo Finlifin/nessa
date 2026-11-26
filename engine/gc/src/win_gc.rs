@@ -1156,7 +1156,12 @@ pub fn gc_init_with_dynamic_bounds(
     };
     let col = collector_with_bounds(min_bound, max_bound);
     if col.live_bytes_approx.load(Ordering::Relaxed) == 0 {
-        external_rc::init_pressure_threshold(min_bound);
+        let external_pressure_basis = if config.heap_size > 0 {
+            config.heap_size
+        } else {
+            min_bound.clamp(32 * 1024 * 1024, 64 * 1024 * 1024)
+        };
+        external_rc::init_pressure_threshold(external_pressure_basis);
     }
     let tls_identity = Box::new(0u8);
     let addr = (&*tls_identity as *const u8) as usize;

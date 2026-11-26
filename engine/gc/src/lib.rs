@@ -82,8 +82,8 @@ pub const LARGE_TAGGED_PREFIX_BYTES: usize = std::mem::size_of::<u64>();
 /// Maximum 8-byte `TaggedValue` words in a single [`PayloadRole::LargeTagged`] object (`67,108,864` words = 512 MiB).
 pub const MAX_LARGE_TAGGED_WORDS: usize = 1 << 26;
 
-/// Default minimum heap size (16 MiB) for dynamic `MemBalancer` heap sizing.
-pub const DEFAULT_MIN_HEAP_SIZE: usize = 16 * 1024 * 1024;
+/// Default minimum heap size (64 MiB) for dynamic `MemBalancer` heap sizing.
+pub const DEFAULT_MIN_HEAP_SIZE: usize = 64 * 1024 * 1024;
 
 /// Default maximum heap size (1024 MiB) for dynamic `MemBalancer` heap sizing.
 pub const DEFAULT_MAX_HEAP_SIZE: usize = 1024 * 1024 * 1024;
@@ -1922,7 +1922,7 @@ mod unix_mmtk {
             let max = env_max.unwrap_or(max_heap_size).max(min);
             return (
                 GCTriggerSelector::DynamicHeapSize(min, max),
-                max.min(256 * 1024 * 1024),
+                min.clamp(32 * 1024 * 1024, 64 * 1024 * 1024),
             );
         }
         if config.heap_size > 0 {
@@ -1935,7 +1935,7 @@ mod unix_mmtk {
             let max = max_heap_size.max(min);
             (
                 GCTriggerSelector::DynamicHeapSize(min, max),
-                max.min(256 * 1024 * 1024),
+                min.clamp(32 * 1024 * 1024, 64 * 1024 * 1024),
             )
         }
     }
@@ -2098,7 +2098,7 @@ impl From<String> for GcPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcConfig {
     /// Fixed heap size in bytes when `> 0`.
-    /// When `0` (the default), uses dynamic `MemBalancer` sizing (`16 MiB ..= 1024 MiB`),
+    /// When `0` (the default), uses dynamic `MemBalancer` sizing (`64 MiB ..= 1024 MiB`),
     /// overridable via `NESSA_HEAP_SIZE_MB` or `NESSA_HEAP_MIN_MB` / `NESSA_HEAP_MAX_MB`.
     pub heap_size: usize,
     pub plan: GcPlan,

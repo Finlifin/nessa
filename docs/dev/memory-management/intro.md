@@ -53,7 +53,7 @@ Unix 与 Windows 均暴露 `#[repr(C)] [cursor: usize, limit: usize]` 布局的 
 
 - **Unix 默认 (`StickyImmix` + `LOS`)**：基于 Immix 块/行结构的粘性分代回收器。大多数回收为仅扫描新生代与记忆集的 Nursery GC，必要时触发全堆 Exhaustive GC 与碎片整理（defrag）。`LOCAL_FORWARDING_BITS_SPEC` 融合在 `ObjectHeader::hash_or_fwd` 低 2 bit 中，实现单原子转发写入。
 - **Unix 回退 (`Immix` + `LOS`)**：可通过 `NESSA_GC_PLAN=immix` 或 `GcConfig { plan: GcPlan::Immix, .. }` 选择；禁用写屏障时 JIT 与解释器均为零屏障开销。
-- **动态堆大小**：`GcConfig::default()` 的 `heap_size == 0` 启用 MMTk `DynamicHeapSize(16 MiB..=1024 MiB)`（`MemBalancerTrigger`）；设置 `heap_size > 0` 或 `NESSA_HEAP_SIZE_MB` 时使用固定堆，也可通过 `NESSA_HEAP_MIN_MB` / `NESSA_HEAP_MAX_MB` 调整动态上下界。`NESSA_GC_THREADS`（默认 `0` 自动取 `available_parallelism().clamp(1, 8)`）控制 GC 并行线程数。
+- **动态堆大小**：`GcConfig::default()` 的 `heap_size == 0` 启用 MMTk `DynamicHeapSize(64 MiB..=1024 MiB)`（`MemBalancerTrigger`）；设置 `heap_size > 0` 或 `NESSA_HEAP_SIZE_MB` 时使用固定堆，也可通过 `NESSA_HEAP_MIN_MB` / `NESSA_HEAP_MAX_MB` 调整动态上下界。`NESSA_GC_THREADS`（默认 `0` 自动取 `available_parallelism().clamp(1, 8)`）控制 GC 并行线程数。
 - **Windows (`win_gc` Mark-Sweep + 32 KiB 块/行 bump 分配器 + `LOS`)**：零外部 C++ 运行时依赖，提供与 Unix 一致的 `Heap` API、`WinBumpPointer` ABI、`ScanKind` 跳过及多 Worker STW 协同。
 - **远期演进方向（未启用）**：并发标记或 `LXR` 低延迟回收器留待未来按需评估。
 
@@ -90,7 +90,7 @@ is_unlogged = ((*(byte_addr as *const u8) >> bit_shift) & 1) == unlogged_bit_val
 
 ## GC 遥测 (`GcStats`)
 
-`engine/gc/src/stats.rs` 提供分片扫描计数、批量小对象字节记账、Minor/Major 回收次数与停顿分布（p50 / p95 / p99 / max ns）。可通过 `gc::gc_stats()` 读取快照，或在运行时设置 `NESSA_GC_STATS_JSON=<path>` 在进程退出前导出完整 JSON 报告。
+`engine/gc/src/stats.rs` 提供分片扫描计数、批量小对象字节记账、Minor/Major 回收次数与停顿分布（p50 / p95 / p99 / max ns）。其中 `bytes_allocated_small` 仅统计 Rust 侧小对象分配（Tier-1 JIT 内联 bump-pointer 快路径为避免热路径开销不更新该计数器，`heap_used_bytes` / `heap_total_bytes` 反映完整的 MMTk 堆用量）。可通过 `gc::gc_stats()` 读取快照，或在运行时设置 `NESSA_GC_STATS_JSON=<path>` 在进程退出前导出完整 JSON 报告。
 
 ## Task Stack Pool
 

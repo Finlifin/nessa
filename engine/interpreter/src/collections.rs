@@ -1797,7 +1797,7 @@ mod tests {
         let trigger_auto_gc = |vm: &mut Vm| {
             let before = vm.completed_collections();
             let junk = "x".repeat(4096);
-            for _ in 0..8192 {
+            for _ in 0..32768 {
                 let _ = vm.alloc_string(&junk).unwrap();
                 if vm.completed_collections() > before {
                     break;

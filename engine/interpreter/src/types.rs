@@ -20,6 +20,9 @@ pub(crate) fn is_type_strictly_leaf(tp: &TypePool, ty: TypeIndex, depth: usize) 
     let Some(canon) = tp.canonical_type(ty) else {
         return false;
     };
+    if tp.contains_associated_type(canon) {
+        return false;
+    }
     match &tp.get(canon).kind {
         TypeKind::Intrinsic(intr) => matches!(
             intr,
@@ -43,44 +46,49 @@ pub(crate) fn is_type_strictly_leaf(tp: &TypePool, ty: TypeIndex, depth: usize) 
     }
 }
 
+/// Precompute [`ScanKind`] for a canonical `Struct`, `Tuple`, or `Newtype` ordinary object allocation.
+///
+/// Marks the object `ScanKind::Leaf` ONLY when every field type is strictly non-heap.
+pub(crate) fn compute_ordinary_scan_kind(tp: &TypePool, canon_ty: TypeIndex) -> ScanKind {
+    if tp.is_reserved_collection_role(canon_ty) || tp.contains_associated_type(canon_ty) {
+        return ScanKind::AllTagged;
+    }
+    let all_non_heap = match &tp.get(canon_ty).kind {
+        TypeKind::Struct { fields, .. } => {
+            fields.iter().all(|f| is_type_strictly_leaf(tp, f.ty, 0))
+        }
+        TypeKind::Tuple { elements } => elements.iter().all(|&t| is_type_strictly_leaf(tp, t, 0)),
+        TypeKind::Newtype { inner, .. } => is_type_strictly_leaf(tp, *inner, 0),
+        _ => false,
+    };
+    if all_non_heap {
+        ScanKind::Leaf
+    } else {
+        ScanKind::AllTagged
+    }
+}
+
 fn compute_aggregate_scan_kind(tp: &TypePool, canon_ty: TypeIndex) -> ScanKind {
     match &tp.get(canon_ty).kind {
-        TypeKind::Struct { fields, .. } => {
-            if tp.is_reserved_collection_role(canon_ty) {
-                return match tp.checked_collection_role(canon_ty) {
-                    Ok(Some(type_pool::CollectionRole::List | type_pool::CollectionRole::Map)) => {
-                        ScanKind::Slot2Only
-                    }
-                    Ok(Some(type_pool::CollectionRole::Bytes)) => ScanKind::Slot3Only,
-                    Ok(Some(type_pool::CollectionRole::MapBuffer)) => ScanKind::MapBuffer,
-                    _ => ScanKind::AllTagged,
-                };
-            }
-            if fields.iter().all(|f| is_type_strictly_leaf(tp, f.ty, 0)) {
-                ScanKind::Leaf
-            } else {
-                ScanKind::AllTagged
+        TypeKind::Struct { .. } if tp.is_reserved_collection_role(canon_ty) => {
+            match tp.checked_collection_role(canon_ty) {
+                Ok(Some(type_pool::CollectionRole::List | type_pool::CollectionRole::Map)) => {
+                    ScanKind::Slot2Only
+                }
+                Ok(Some(type_pool::CollectionRole::Bytes)) => ScanKind::Slot3Only,
+                Ok(Some(type_pool::CollectionRole::MapBuffer)) => ScanKind::MapBuffer,
+                _ => ScanKind::AllTagged,
             }
         }
-        TypeKind::Tuple { elements } => {
-            if elements.iter().all(|&t| is_type_strictly_leaf(tp, t, 0)) {
-                ScanKind::Leaf
-            } else {
-                ScanKind::AllTagged
-            }
-        }
-        TypeKind::Newtype { inner, .. } => {
-            if is_type_strictly_leaf(tp, *inner, 0) {
-                ScanKind::Leaf
-            } else {
-                ScanKind::AllTagged
-            }
+        TypeKind::Struct { .. } | TypeKind::Tuple { .. } | TypeKind::Newtype { .. } => {
+            compute_ordinary_scan_kind(tp, canon_ty)
         }
         TypeKind::Future { .. } => ScanKind::Leaf,
         TypeKind::Enum { variants, .. } => {
-            if variants
-                .iter()
-                .all(|v| v.fields.iter().all(|f| is_type_strictly_leaf(tp, f.ty, 0)))
+            if !tp.contains_associated_type(canon_ty)
+                && variants
+                    .iter()
+                    .all(|v| v.fields.iter().all(|f| is_type_strictly_leaf(tp, f.ty, 0)))
             {
                 ScanKind::Leaf
             } else {

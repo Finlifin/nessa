@@ -13,6 +13,7 @@ use nsbc::{FuncId, Instruction, Opcode, Reg};
 use runtime::{Number, TaggedValue, TaskId};
 use type_pool::{Intrinsic, TypeKind};
 
+use crate::types::compute_ordinary_scan_kind;
 use crate::{DispatchResult, Vm, VmError, a_fields, is_truthy};
 
 /// Result returned to `Vm::execute_task` after a native JIT execution slice.
@@ -784,73 +785,6 @@ def_jit_helper!(
         finish_dispatch(rt_ctx, session, vm, res)
     }
 );
-
-/// Returns `true` iff every runtime `TaggedValue` of `ty` is strictly guaranteed to be an
-/// immediate (never a heap pointer).
-///
-/// NOTE: `i64`/`u64`/`isize`/`usize`/`f64`/`f32`/`i128`/`u128` MUST return `false` because
-/// out-of-range integers and uncompressible floats are heap-boxed!
-fn is_strictly_non_heap_type(
-    tp: &type_pool::TypePool,
-    ty: type_pool::TypeIndex,
-    depth: u8,
-) -> bool {
-    if depth == 0 {
-        return false;
-    }
-    let Some(canon) = tp.canonical_type(ty) else {
-        return false;
-    };
-    if tp.contains_associated_type(canon) {
-        return false;
-    }
-    match &tp.get(canon).kind {
-        TypeKind::Intrinsic(intr) => matches!(
-            intr,
-            Intrinsic::U8
-                | Intrinsic::U16
-                | Intrinsic::U32
-                | Intrinsic::I8
-                | Intrinsic::I16
-                | Intrinsic::I32
-                | Intrinsic::Bool
-                | Intrinsic::Char
-                | Intrinsic::Unit
-                | Intrinsic::NoReturn
-                | Intrinsic::Type
-        ),
-        TypeKind::Enum { variants, .. } => variants.iter().all(|v| v.fields.is_empty()),
-        TypeKind::Optional { inner } => is_strictly_non_heap_type(tp, *inner, depth - 1),
-        _ => false,
-    }
-}
-
-/// Precompute [`ScanKind`] for a canonical `Struct`, `Tuple`, or `Newtype` object allocation.
-///
-/// Marks the object `ScanKind::Leaf` ONLY when every field type is strictly non-heap.
-fn compute_ordinary_scan_kind(
-    tp: &type_pool::TypePool,
-    canon_ty: type_pool::TypeIndex,
-) -> ScanKind {
-    if tp.is_reserved_collection_role(canon_ty) || tp.contains_associated_type(canon_ty) {
-        return ScanKind::AllTagged;
-    }
-    let all_non_heap = match &tp.get(canon_ty).kind {
-        TypeKind::Struct { fields, .. } => fields
-            .iter()
-            .all(|f| is_strictly_non_heap_type(tp, f.ty, 8)),
-        TypeKind::Tuple { elements } => elements
-            .iter()
-            .all(|&el| is_strictly_non_heap_type(tp, el, 8)),
-        TypeKind::Newtype { inner, .. } => is_strictly_non_heap_type(tp, *inner, 8),
-        _ => false,
-    };
-    if all_non_heap {
-        ScanKind::Leaf
-    } else {
-        ScanKind::AllTagged
-    }
-}
 
 def_jit_helper!(
     fn helper_alloc_object_fast(
