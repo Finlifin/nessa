@@ -1572,9 +1572,21 @@ impl Vm {
     pub fn add_functions_batch(&mut self, functions: impl IntoIterator<Item = FunctionCode>) {
         let _operation = self.operation();
         self.with_exclusive_shared_mut(|shared| {
+            let mut counts = shared.roots.func_reg_counts.lock();
             for code in functions {
-                shared.bytecode.add_function(code);
+                let reg_bound = code
+                    .register_count
+                    .max(code.param_count)
+                    .max(1)
+                    .min(runtime::GP_REGISTER_COUNT as u8);
+                let id = shared.bytecode.add_function(code);
+                let idx = id.0 as usize;
+                if counts.len() <= idx {
+                    counts.resize(idx + 1, runtime::GP_REGISTER_COUNT as u8);
+                }
+                counts[idx] = reg_bound;
             }
+            drop(counts);
             shared.metadata_epoch.fetch_add(1, Ordering::Release);
         });
     }
